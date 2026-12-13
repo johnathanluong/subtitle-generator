@@ -62,12 +62,19 @@ def publish(source, target):
         staged.unlink(missing_ok=True)
 
 
-def invoke(exe, args, stop):
+def invoke(exe, args, stop, diagnostic=None):
+    extra = {}
+    if diagnostic:
+        import amd
+        import diagnostics
+        trace = Path(args[args.index("--output_dir") + 1]) / "rocblas.log"
+        extra = amd.environment(exe, trace)
+        diagnostic.add("Request: HIP (cuda API), float16, " + args[args.index("--task") + 1])
     with tempfile.TemporaryFile() as log, subprocess.Popen(
             [exe, *args], cwd=exe.parent, stdin=subprocess.DEVNULL,
             stdout=log, stderr=subprocess.STDOUT,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            env={**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"}) as proc:
+            env={**os.environ, **extra, "PYINSTALLER_RESET_ENVIRONMENT": "1"}) as proc:
         while proc.poll() is None:
             if stop():
                 if os.name == "nt":
@@ -80,13 +87,23 @@ def invoke(exe, args, stop):
                 proc.wait(timeout=0.3)
             except subprocess.TimeoutExpired:
                 pass
+        if diagnostic:
+            calls, fallback, tokens = diagnostics.evidence(log, trace)
+            diagnostic.add(f"XXL exit={proc.returncode} / 0x{proc.returncode & 0xffffffff:08X}, "
+                           f"rocBLAS GEMM calls={calls}, CPU fallback marker={fallback}")
+            if tokens:
+                diagnostic.add("Runtime markers: " + ", ".join(tokens))
+            if proc.returncode:
+                raise RuntimeError("AMD failed · see diagnostics")
+            if fallback or not calls:
+                raise RuntimeError("AMD unverified · no output saved")
         if proc.returncode:
             log.seek(max(0, log.tell() - 500))
             raise RuntimeError(f"XXL exited with {proc.returncode}. " +
                                log.read().decode(errors="replace").strip())
 
 
-def generate(video, exe, device, report, stop):
+def generate(video, exe, device, report, stop, diagnostic=None):
     saved = []
     for lang, task in [("ja", "transcribe"), ("en", "translate")]:
         check(stop)
@@ -99,11 +116,21 @@ def generate(video, exe, device, report, stop):
                     "--device", device, "--compute_type", "int8" if device == "cpu" else "float16",
                     "--task", task, "--output_format", "srt", "--output_dir", directory,
                     "--beep_off"]
-            invoke(exe, args, stop)
+            if device == "amd":
+                if diagnostic is None:
+                    raise ValueError("Missing AMD diagnostics")
+                args[args.index("--device")+1] = "cuda"
+                invoke(exe, args, stop, diagnostic)
+            else:
+                invoke(exe, args, stop)
             check(stop)
             results = list(Path(directory).glob("*.srt"))
             if len(results) != 1:
                 raise ValueError("Expected one subtitle file from XXL")
             publish(results[0], target)
+            if device == "amd":
+                diagnostic.add(f"{lang}: AMD GPU confirmed · valid SRT")
             saved.append(lang)
+    if device == "amd" and saved:
+        return "AMD GPU confirmed · " + ", ".join(saved)
     return "Saved · " + ", ".join(saved) if saved else "Skipped · files exist"

@@ -73,7 +73,7 @@ def prepare(exe, report, stop, fetch=download):
             engine.check(stop)
             return shutil.copy2(src, dest)
         shutil.copytree(exe.parent, target, copy_function=copy,
-                        ignore=shutil.ignore_patterns("_models", "models", "*.log", "*.srt"))
+                        ignore=shutil.ignore_patterns("*.log", "*.srt"))
         for name in PACKAGES:
             archive = Path(tmp) / name
             fetch(name, archive, report, stop)
@@ -91,3 +91,16 @@ def environment(exe, trace):
             "HIPBLASLT_TENSILE_LIBPATH": str(libs / "hipblaslt/library"),
             "ROCBLAS_LAYER": "1", "ROCBLAS_LOG_TRACE_PATH": str(trace),
             "CT2_VERBOSE": "1"}
+
+
+def test_clip(video, exe, report, stop, diagnostic):
+    """Exercise XXL without touching the source video's existing subtitles."""
+    import subprocess
+    with tempfile.TemporaryDirectory() as tmp:
+        wav = Path(tmp) / "sample.wav"
+        report("Extracting first 30 seconds")
+        subprocess.run([exe.parent / "ffmpeg.exe", "-nostdin", "-v", "error",
+                        "-i", video, "-t", "30", "-vn", "-ar", "16000",
+                        "-ac", "1", wav], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=60, creationflags=subprocess.CREATE_NO_WINDOW, check=True)
+        return engine.generate(wav, exe, "amd", report, stop, diagnostic)

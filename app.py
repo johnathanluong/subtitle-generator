@@ -7,31 +7,70 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QHBoxLayout
                                QLabel, QListWidget, QMessageBox, QPushButton,
                                QVBoxLayout, QWidget)
 import engine
+import amd
+import diagnostics
 
 
 class Batch(QThread):
     status = Signal(int, str)
 
+    result = Signal(str, str)
+
     def run(self):
         stop = self.isInterruptionRequested
-        exe = engine.executable()
-        if not exe:
-            try:
-                engine.install(lambda msg: self.status.emit(-1, msg), stop)
+        def note(msg):
+            self.status.emit(-1, msg)
+        debug = diagnostics.Report(self.device)
+        failures = 0
+        stage = "XXL setup"
+        try:
+            exe = engine.executable()
+            if not exe:
+                engine.install(note, stop)
                 exe = engine.executable()
-            except Exception as error:
-                self.status.emit(-1, str(error))
-                return
-        self.status.emit(-1, "Large-v3 downloads on first use · Subsequent runs use local files")
-        for i, video in enumerate(self.files):
-            if stop():
-                break
-            try:
-                result = engine.generate(video, exe, self.device,
-                                         lambda msg: self.status.emit(i, msg), stop)
-            except Exception as error:
-                result = str(error)
-            self.status.emit(i, result)
+            if self.device == "amd":
+                debug.add(amd.VERSION)
+                stage = "AMD runtime preparation"
+                exe = amd.prepare(exe, note, stop)
+                debug.add("Isolated runtime ready")
+                stage = "HIP device check"
+                note(stage)
+                diagnostics.probe(exe, debug)
+            note("Large-v3 downloads on first use · Subsequent runs use local files")
+            for i, video in enumerate(self.files):
+                engine.check(stop)
+                def progress(msg):
+                    debug.add(f"Job {i+1}: {msg}")
+                    self.status.emit(i, msg)
+                stage = "GPU test" if self.testing else "Generation"
+                try:
+                    if self.testing:
+                        outcome = amd.test_clip(video, exe, progress, stop, debug)
+                    else:
+                        outcome = engine.generate(video, exe, self.device, progress, stop, debug)
+                    debug.add(outcome)
+                except InterruptedError:
+                    raise
+                except Exception as exc:
+                    failures += 1
+                    debug.add(f"{stage} failed: {type(exc).__name__}, "
+                              f"code={getattr(exc, 'returncode', getattr(exc, 'errno', None))}")
+                    outcome = str(exc) if isinstance(exc, (RuntimeError, ValueError)) else type(exc).__name__
+                self.status.emit(i, outcome)
+                if self.testing:
+                    break
+            if self.testing:
+                summary = ("AMD test failed or unverified · See diagnostics" if failures else
+                           "AMD GPU confirmed · Both passes completed on the sample")
+            else:
+                summary = f"Queue finished · {failures} failed · See diagnostics"
+        except InterruptedError:
+            summary = "Stopped"
+        except Exception as exc:
+            summary = f"{stage} failed · {type(exc).__name__} · See diagnostics"
+            debug.add(f"System code={getattr(exc, 'errno', None)}, HTTP={getattr(exc, 'code', None)}")
+        debug.add(summary)
+        self.result.emit(summary, debug.text())
 
 
 class Window(QWidget):
@@ -44,6 +83,8 @@ class Window(QWidget):
         self.worker = Batch(self)
         self.worker.status.connect(self.update_status)
         self.worker.finished.connect(self.finished)
+        self.worker.result.connect(self.show_result)
+        self.last_report = ""
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 24, 24, 24)
         layout.setSpacing(14)
@@ -71,6 +112,14 @@ class Window(QWidget):
         self.mode.addItem("Choose processing device", None)
         self.mode.addItem("CPU · compatible test mode", "cpu")
         self.mode.addItem("NVIDIA CUDA", "cuda")
+        self.mode.addItem("AMD ROCm · experimental", "amd")
+        self.test = QPushButton("Test AMD GPU")
+        self.test.clicked.connect(lambda: self.toggle(True))
+        self.details = QPushButton("Diagnostics")
+        self.details.setEnabled(False)
+        self.details.clicked.connect(self.diagnostics)
+        actions.insertWidget(3, self.test)
+        actions.insertWidget(4, self.details)
         controls.addWidget(self.mode)
         controls.addStretch()
         self.start = QPushButton("Generate subtitles")
@@ -115,20 +164,49 @@ class Window(QWidget):
             item.setToolTip(str(self.files[i]) + "\n" + msg)
             self.queue.scrollToItem(item)
 
-    def toggle(self):
+    def show_result(self, summary, report):
+        self.last_report = report
+        self.details.setEnabled(True)
+        self.note.setText(summary)
+        if self.worker.testing:
+            self.diagnostics()
+
+    def diagnostics(self):
+        box = QMessageBox(self)
+        box.setWindowTitle("Diagnostics · local only")
+        box.setTextFormat(Qt.PlainText)
+        box.setText(self.last_report[:3500])
+        box.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        copy = box.addButton("Copy report", QMessageBox.ActionRole)
+        box.addButton(QMessageBox.Close)
+        box.exec()
+        if box.clickedButton() == copy:
+            QApplication.clipboard().setText(self.last_report)
+
+    def toggle(self, testing=False):
         if self.worker.isRunning():
             self.worker.requestInterruption()
             self.start.setText("Stopping…")
             self.start.setEnabled(False)
             return
+        if testing:
+            self.mode.setCurrentIndex(self.mode.findData("amd"))
         if not self.files or not self.mode.currentData():
-            self.note.setText("Add videos and choose a device. Use CPU for AMD testing.")
+            self.note.setText("Add a video with speech at the start, then test AMD or choose a device.")
             return
         if not engine.executable() and QMessageBox.question(
                 self, "First run", "Download and run Faster Whisper XXL from Purfview on GitHub "
                 "and let it fetch Large-v3? Downloads total about 4.5 GB.") != QMessageBox.Yes:
             return
-        for widget in (self.mode, self.clear, self.add):
+        if self.mode.currentData() == "amd" and not amd.DEST.exists():
+            if QMessageBox.question(self, "Experimental AMD runtime",
+                    "Download 1.32 GB from OpenNMT and AMD and create an isolated copy of XXL? "
+                    "Allow 10 GB extra free space. No driver changes. The GPU test uses the first "
+                    "30 seconds of the first video and discards test subtitles.") != QMessageBox.Yes:
+                return
+        self.worker.testing = testing
+        self.details.setEnabled(False)
+        for widget in (self.test, self.mode, self.clear, self.add):
             widget.setEnabled(False)
         self.start.setText("Stop queue")
         self.worker.files = self.files.copy()
@@ -136,7 +214,7 @@ class Window(QWidget):
         self.worker.start()
 
     def finished(self):
-        for widget in (self.mode, self.clear, self.add, self.start):
+        for widget in (self.test, self.mode, self.clear, self.add, self.start):
             widget.setEnabled(True)
         self.start.setText("Generate subtitles")
 
@@ -150,6 +228,8 @@ class Window(QWidget):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 4 and sys.argv[1] == "--hip-probe":
+        sys.exit(diagnostics.hip_probe(Path(sys.argv[2]), Path(sys.argv[3])))
     app = QApplication(sys.argv)
     window = Window()
     window.show()

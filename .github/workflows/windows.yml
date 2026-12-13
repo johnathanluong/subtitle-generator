@@ -33,6 +33,7 @@ jobs:
           $url = python -c "import engine;print(engine.URL)"
           curl.exe -fL --retry 3 $url -o xxl.7z
           if ($LASTEXITCODE) { exit 1 }
+          if ((Get-FileHash xxl.7z).Hash -ne '237dee23939cdabfc96ef859fc5e584b842c3a5557e0d2ca744e1f87c14c5844') { throw 'Unexpected XXL archive' }
           New-Item -ItemType Directory runtime
           & "$env:SystemRoot/System32/tar.exe" -xf xxl.7z -C runtime
           if ($LASTEXITCODE) { exit 1 }
