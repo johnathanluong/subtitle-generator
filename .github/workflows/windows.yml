@@ -39,9 +39,11 @@ jobs:
           python -c "import engine; assert engine.executable()"
           if ($LASTEXITCODE) { exit 1 }
           (Get-FileHash xxl.7z).Hash | Set-Content -Encoding ascii dist/SubtitleGenerator/xxl.sha256
-      - name: Inspect XXL runtime compatibility
+      - name: Check isolated AMD runtime startup
         run: |
-          Get-ChildItem runtime -Recurse -File | Where-Object { $_.Name -match 'ctranslate2|^python3.*dll|^_ext.*pyd|amdhip|hipblas|cublas|^ffmpeg.exe|^faster-whisper-xxl.exe' } | ForEach-Object { Write-Host $_.FullName }
+          python -c "import amd, engine; amd.prepare(engine.executable(), lambda msg: None, lambda: False)"
+          if ($LASTEXITCODE) { exit 1 }
+          python -c "import subprocess, amd, engine, os; exe=amd.DEST / engine.executable().name; subprocess.run([exe, '--help'], cwd=exe.parent, env={**os.environ, **amd.environment(exe, amd.DEST / 'trace')}, timeout=90, check=True)"
       - name: Launch packaged GUI
         working-directory: dist/SubtitleGenerator
         run: |
