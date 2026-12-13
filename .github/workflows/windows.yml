@@ -39,6 +39,9 @@ jobs:
           python -c "import engine; assert engine.executable()"
           if ($LASTEXITCODE) { exit 1 }
           (Get-FileHash xxl.7z).Hash | Set-Content -Encoding ascii dist/SubtitleGenerator/xxl.sha256
+      - name: Inspect XXL runtime compatibility
+        run: |
+          Get-ChildItem runtime -Recurse -File | Where-Object { $_.Name -match 'ctranslate2|^python3.*dll|^_ext.*pyd|amdhip|hipblas|cublas|^ffmpeg.exe|^faster-whisper-xxl.exe' } | ForEach-Object { Write-Host $_.FullName }
       - name: Launch packaged GUI
         working-directory: dist/SubtitleGenerator
         run: |
