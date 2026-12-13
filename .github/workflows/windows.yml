@@ -51,6 +51,8 @@ jobs:
           Move-Item check/amd-245-493 .
           Move-Item check/runtime .
           python -c "import subprocess, amd, engine, os; exe=amd.DEST / engine.executable().name; subprocess.run([exe, '--help'], cwd=exe.parent, env={**os.environ, **amd.environment(exe, amd.DEST / 'trace')}, timeout=90, check=True)"
+      - name: Validate each preset with two audio files on CPU
+        run: python check_windows.py
       - name: Launch packaged GUI
         working-directory: dist/SubtitleGenerator
         run: |

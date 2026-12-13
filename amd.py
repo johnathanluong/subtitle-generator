@@ -133,16 +133,17 @@ def prepare(exe, report, stop, fetch=download):
     return DEST / exe.name
 
 
-def environment(exe, trace):
+def environment(exe, trace, detailed=False):
     libs = exe.parent / "_xxl_data/ctranslate2"
     return {"PATH": str(libs) + os.pathsep + os.environ.get("PATH", ""),
             "ROCBLAS_TENSILE_LIBPATH": str(libs / "rocblas/library"),
             "HIPBLASLT_TENSILE_LIBPATH": str(libs / "hipblaslt/library"),
-            "ROCBLAS_LAYER": "1", "ROCBLAS_LOG_TRACE_PATH": str(trace),
+            "ROCBLAS_LAYER": "1" if detailed else "4",
+            ("ROCBLAS_LOG_TRACE_PATH" if detailed else "ROCBLAS_LOG_PROFILE_PATH"): str(trace),
             "CT2_VERBOSE": "1"}
 
 
-def test_clip(video, exe, report, stop, diagnostic):
+def test_clip(video, exe, report, stop, diagnostic, preset="Balanced"):
     """Exercise XXL without touching the source video's existing subtitles."""
     import subprocess
     with tempfile.TemporaryDirectory() as tmp:
@@ -152,4 +153,4 @@ def test_clip(video, exe, report, stop, diagnostic):
                         "-i", video, "-t", "30", "-vn", "-ar", "16000",
                         "-ac", "1", wav], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                        timeout=60, creationflags=subprocess.CREATE_NO_WINDOW, check=True)
-        return engine.generate(wav, exe, "amd", report, stop, diagnostic)
+        return engine.generate(wav, exe, "amd", report, stop, diagnostic, preset, detailed=True)

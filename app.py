@@ -5,12 +5,14 @@ from pathlib import Path
 import sys
 
 from PySide6.QtCore import QThread, Signal, Qt, QTimer
-from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QHBoxLayout,
+from PySide6.QtWidgets import (QDialog, QPlainTextEdit, QTabWidget, QApplication, QComboBox, QFileDialog, QHBoxLayout,
                                QLabel, QProgressBar, QListWidget, QMessageBox, QPushButton,
                                QVBoxLayout, QWidget)
 import engine
 import amd
 import diagnostics
+import benchmark
+import plamo
 
 
 class Batch(QThread):
@@ -23,7 +25,7 @@ class Batch(QThread):
         def note(msg):
             self.status.emit(-1, msg)
         debug = diagnostics.Report(self.device)
-        failures = 0
+        self.comparison = None
         stage = "XXL setup"
         try:
             exe = engine.executable()
@@ -43,35 +45,26 @@ class Batch(QThread):
                 note(stage)
                 diagnostics.probe(exe, debug)
 
-            for i, video in enumerate(self.files):
-                engine.check(stop)
-                def progress(msg):
-                    if "MB" not in msg and "%" not in msg:
-                        debug.add(f"Job {i+1}: {msg}")
-                    note(f"Video {i+1}/{1 if self.testing else len(self.files)} · {msg}")
-                    self.status.emit(i, msg)
-                stage = "GPU test" if self.testing else "Generation"
-                try:
-                    if self.testing:
-                        outcome = amd.test_clip(video, exe, progress, stop, debug)
-                    else:
-                        outcome = engine.generate(video, exe, self.device, progress, stop, debug)
-                    debug.add(outcome)
-                except InterruptedError:
-                    raise
-                except Exception as exc:
-                    failures += 1
-                    debug.add(f"{stage} failed: {type(exc).__name__}, "
-                              f"code={getattr(exc, 'returncode', getattr(exc, 'errno', None))}")
-                    outcome = str(exc) if isinstance(exc, (RuntimeError, ValueError)) else type(exc).__name__
-                self.status.emit(i, outcome)
-                if self.testing:
-                    break
-            if self.testing:
-                summary = ("AMD test failed or unverified · See diagnostics" if failures else
-                           "AMD GPU confirmed · Both passes completed on the sample")
+            debug.add(f"Preset {self.preset} · output {self.mode}")
+            languages = ("en",) if self.mode == "en" else ("ja", "en")
+            if self.benchmark:
+                stage = "Benchmark"
+                self.comparison = benchmark.run(self.files[0], exe, self.device, languages, note, stop, debug)
+                summary = f"Benchmark · {len(self.comparison[1])}/3 presets completed"
+            elif self.testing:
+                stage = "GPU test"
+                amd.test_clip(self.files[0], exe, note, stop, debug, self.preset)
+                summary = "AMD GPU confirmed · Both passes completed on the sample"
             else:
-                summary = f"Queue finished · {failures} failed · See diagnostics"
+                stage = "Generation"
+                if self.mode == "plamo":
+                    languages = ("ja",)
+                failed = engine.queue(self.files, exe, self.device, self.preset, languages,
+                                      self.status.emit, note, stop, debug)
+                if self.mode == "plamo":
+                    stage = "PLaMo translation"
+                    plamo.run(self.files, failed, self.status.emit, note, stop, debug)
+                summary = f"Queue finished · {len(failed)} failed · See diagnostics"
         except InterruptedError:
             summary = "Stopped"
         except Exception as exc:
@@ -85,7 +78,7 @@ class Window(QWidget):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Subtitle Generator")
-        self.resize(700, 470)
+        self.resize(770, 540)
         self.setAcceptDrops(True)
         self.files = []
         self.worker = Batch(self)
@@ -96,7 +89,24 @@ class Window(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 24, 24, 24)
         layout.setSpacing(14)
-        layout.addWidget(QLabel("<h2>Japanese → English</h2>Faster Whisper XXL · Large-v3 · Direct translation"))
+        layout.addWidget(QLabel("<h2>Japanese → English</h2>Faster Whisper XXL · Large-v3"))
+        settings = QHBoxLayout()
+        self.preset = QComboBox()
+        self.preset.addItems(list(engine.PRESETS))
+        self.preset.setCurrentText("Balanced")
+        self.output = QComboBox()
+        self.output.addItem("Japanese + English", "both")
+        self.output.addItem("English only", "en")
+        self.output.addItem("Japanese + English · PLaMo (Vulkan)", "plamo")
+        settings.addWidget(QLabel("Preset"))
+        settings.addWidget(self.preset)
+        settings.addWidget(QLabel("Output"))
+        settings.addWidget(self.output)
+        settings.addStretch()
+        self.bench = QPushButton("Benchmark")
+        self.bench.clicked.connect(lambda: self.toggle(benchmarking=True))
+        settings.addWidget(self.bench)
+        layout.addLayout(settings)
         actions = QHBoxLayout()
         self.add = QPushButton("＋ Add videos")
         self.add.clicked.connect(self.choose)
@@ -203,8 +213,31 @@ class Window(QWidget):
         self.last_report = report
         self.details.setEnabled(True)
         self.note.setText(summary)
-        if self.worker.testing:
+        if self.worker.comparison:
+            self.compare()
+        elif self.worker.testing or self.worker.benchmark:
             self.diagnostics()
+
+    def compare(self):
+        summary, samples = self.worker.comparison
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Benchmark · first video · local results")
+        dialog.resize(740, 570)
+        layout = QVBoxLayout(dialog)
+        tabs = QTabWidget()
+        layout.addWidget(tabs)
+        def add(label, text):
+            view = QPlainTextEdit()
+            view.setReadOnly(True)
+            view.setPlainText(text)
+            tabs.addTab(view, label)
+        add("Results", summary)
+        for preset, data in samples.items():
+            add(preset, "\n\n".join(lang.upper()+"\n"+text for lang, text in data.items()))
+        copy = QPushButton("Copy report without subtitles")
+        copy.clicked.connect(lambda: QApplication.clipboard().setText(self.last_report))
+        layout.addWidget(copy)
+        dialog.exec()
 
     def diagnostics(self):
         box = QMessageBox(self)
@@ -218,7 +251,7 @@ class Window(QWidget):
         if box.clickedButton() == copy:
             QApplication.clipboard().setText(self.last_report)
 
-    def toggle(self, testing=False):
+    def toggle(self, testing=False, benchmarking=False):
         if self.worker.isRunning():
             self.worker.requestInterruption()
             self.start.setText("Stopping…")
@@ -229,6 +262,19 @@ class Window(QWidget):
         if not self.files or not self.mode.currentData():
             self.note.setText("Add a video with speech at the start, then test AMD or choose a device.")
             return
+        if benchmarking:
+            passes = "English only" if self.output.currentData() == "en" else "Japanese and English"
+            if QMessageBox.question(self, "Compare all three Whisper presets",
+                    f"Run {passes} on the first 90 seconds of the first video? "
+                    "Choose a clip with clear speech. This may take several minutes. "
+                    "The benchmark uses direct Whisper translation and leaves existing files untouched.") != QMessageBox.Yes:
+                return
+        elif not testing and self.output.currentData() == "plamo" and not plamo.ready():
+            if QMessageBox.question(self, "Optional PLaMo 3 Translate 8B",
+                    'Download 5.32 GB of model and Vulkan runtime files? Review the '
+                    '<a href="https://huggingface.co/pfnet/plamo-3-translate-8b-GGUF">PLaMo Community License</a> '
+                    'before proceeding. Existing Japanese SRTs will be reused.') != QMessageBox.Yes:
+                return
         if not engine.executable() and QMessageBox.question(
                 self, "First run", "Download and run Faster Whisper XXL from Purfview on GitHub "
                 "and let it fetch Large-v3? Downloads total about 4.5 GB.") != QMessageBox.Yes:
@@ -240,6 +286,9 @@ class Window(QWidget):
                     "30 seconds of the first video and discards test subtitles.") != QMessageBox.Yes:
                 return
         self.worker.testing = testing
+        self.worker.benchmark = benchmarking
+        self.worker.preset = self.preset.currentText()
+        self.worker.mode = self.output.currentData()
         self.details.setEnabled(True)
         self.started = self.changed = time.monotonic()
         self.note.setText("Checking runtime and device")
@@ -248,7 +297,7 @@ class Window(QWidget):
         self.elapsed.show()
         self.tick()
         self.timer.start(1000)
-        for widget in (self.test, self.mode, self.clear, self.add):
+        for widget in (self.preset, self.output, self.bench, self.test, self.mode, self.clear, self.add):
             widget.setEnabled(False)
         self.start.setText("Stop queue")
         self.worker.files = self.files.copy()
@@ -256,7 +305,7 @@ class Window(QWidget):
         self.worker.start()
 
     def finished(self):
-        for widget in (self.test, self.mode, self.clear, self.add, self.start):
+        for widget in (self.preset, self.output, self.bench, self.test, self.mode, self.clear, self.add, self.start):
             widget.setEnabled(True)
         self.start.setText("Generate subtitles")
 
@@ -292,6 +341,8 @@ if __name__ == "__main__":
         window.started = window.changed = time.monotonic()
         window.update_status(-1, "Transcribing Japanese · 42%")
         window.tick()
+        if window.preset.currentText() != "Balanced" or window.output.count() != 3:
+            sys.exit(1)
         if window.queue.count() != 1 or window.bar.value() != 42:
             sys.exit(1)
         (engine.ROOT / "smoke.ok").touch()

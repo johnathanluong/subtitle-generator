@@ -64,13 +64,13 @@ def publish(source, target):
         staged.unlink(missing_ok=True)
 
 
-def invoke(exe, args, stop, diagnostic=None, report=None):
+def invoke(exe, args, stop, diagnostic=None, report=None, detailed=False):
     extra = {}
     if diagnostic:
         import amd
         import diagnostics
         trace = Path(args[args.index("--output_dir") + 1]) / "rocblas.log"
-        extra = amd.environment(exe, trace)
+        extra = amd.environment(exe, trace, detailed)
         diagnostic.add("Request: HIP (cuda API), float16, " + args[args.index("--task") + 1])
     output = Path(args[args.index("--output_dir") + 1])
     monitor = Monitor(exe.parent / "_models", args[args.index("--task") + 1], report) if report else None
@@ -97,7 +97,7 @@ def invoke(exe, args, stop, diagnostic=None, report=None):
         if diagnostic:
             calls, fallback, tokens = diagnostics.evidence(log, trace)
             diagnostic.add(f"XXL exit={proc.returncode} / 0x{proc.returncode & 0xffffffff:08X}, "
-                           f"rocBLAS GEMM calls={calls}, CPU fallback marker={fallback}")
+                           f"rocBLAS GEMM {'calls' if detailed else 'profiles'}={calls}, CPU fallback marker={fallback}")
             if tokens:
                 diagnostic.add("Runtime markers: " + ", ".join(tokens))
             if proc.returncode:
@@ -110,34 +110,121 @@ def invoke(exe, args, stop, diagnostic=None, report=None):
                                log.read().decode(errors="replace").strip())
 
 
-def generate(video, exe, device, report, stop, diagnostic=None):
-    saved = []
-    for lang, task in [("ja", "transcribe"), ("en", "translate")]:
+PRESETS = {"Quality": (5, None), "Balanced": (3, 4), "Fast": (1, 8)}
+TASKS = {"ja": "transcribe", "en": "translate"}
+
+
+def options(preset):
+    beam, batch = PRESETS[preset]
+    flags = ["--beam_size", str(beam), "--model_preload", "True",
+             "--vad_filter", "True", "--vad_method", "silero_v5_fw",
+             "--vad_threshold", "0.45", "--vad_min_silence_duration_ms", "800",
+             "--vad_speech_pad_ms", "300"]
+    if batch:
+        flags.extend(["--batched", "--batch_size", str(batch)])
+    return flags
+
+
+def run_group(videos, exe, device, report, stop, diagnostic, preset, lang, detailed=False):
+    check(stop)
+    if device == "amd" and diagnostic is None:
+        raise ValueError("Missing AMD diagnostics")
+    report("Transcribing Japanese" if lang == "ja" else "Translating to English")
+    with tempfile.TemporaryDirectory() as directory:
+        args = [*videos, "--language", "ja", "--model", "large-v3",
+                "--device", "cuda" if device == "amd" else device,
+                "--compute_type", "int8" if device == "cpu" else "float16",
+                "--task", TASKS[lang], "--output_format", "srt", "--output_dir", directory,
+                "--beep_off", "--print_progress", *options(preset)]
+        if device == "amd":
+            invoke(exe, args, stop, diagnostic, report, detailed=detailed)
+        else:
+            invoke(exe, args, stop, report=report)
         check(stop)
-        target = video.with_suffix(f".{lang}.srt")
-        if target.exists():
+        results = list(Path(directory).glob("*.srt"))
+        if len(videos) == 1 and len(results) != 1:
+            raise ValueError("Expected one subtitle file from XXL")
+        for video in videos:
+            source = results[0] if len(videos) == 1 else Path(directory) / (video.stem + ".srt")
+            if not source.exists():
+                raise ValueError("Missing group output")
+            publish(source, video.with_suffix(f".{lang}.srt"))
+        if device == "amd":
+            diagnostic.add(f"{lang}: AMD GPU confirmed · {len(videos)} valid SRT")
+
+
+def generate(video, exe, device, report, stop, diagnostic=None, preset="Balanced",
+             languages=("ja", "en"), detailed=False):
+    saved = []
+    for lang in languages:
+        check(stop)
+        if video.with_suffix(f".{lang}.srt").exists():
             continue
-        report("Transcribing Japanese" if lang == "ja" else "Translating to English")
-        with tempfile.TemporaryDirectory() as directory:
-            args = [video, "--language", "ja", "--model", "large-v3",
-                    "--device", device, "--compute_type", "int8" if device == "cpu" else "float16",
-                    "--task", task, "--output_format", "srt", "--output_dir", directory,
-                    "--beep_off", "--print_progress"]
-            if device == "amd":
-                if diagnostic is None:
-                    raise ValueError("Missing AMD diagnostics")
-                args[args.index("--device")+1] = "cuda"
-                invoke(exe, args, stop, diagnostic, report)
-            else:
-                invoke(exe, args, stop, report=report)
+        run_group([video], exe, device, report, stop, diagnostic, preset, lang, detailed)
+        saved.append(lang)
+    if not saved:
+        return "Skipped · files exist"
+    return ("AMD GPU confirmed · " if device == "amd" else "Saved · ") + ", ".join(saved)
+
+
+def groups(files, lang):
+    """Keep command lines short and avoid ambiguous output names."""
+    batch, stems, length = [], set(), 0
+    for i, video in enumerate(files):
+        if video.with_suffix(f".{lang}.srt").exists():
+            continue
+        if video.stem.casefold() in stems or length + len(str(video)) > 12000 or len(batch) == 16:
+            if batch:
+                yield batch
+            batch, stems, length = [], set(), 0
+        batch.append((i, video))
+        stems.add(video.stem.casefold())
+        length += len(str(video))
+    if batch:
+        yield batch
+
+
+def queue(files, exe, device, preset, languages, status, note, stop, debug):
+    failed = set()
+    saved = [[] for _ in files]
+    for lang in languages:
+        for group in groups(files, lang):
             check(stop)
-            results = list(Path(directory).glob("*.srt"))
-            if len(results) != 1:
-                raise ValueError("Expected one subtitle file from XXL")
-            publish(results[0], target)
-            if device == "amd":
-                diagnostic.add(f"{lang}: AMD GPU confirmed · valid SRT")
-            saved.append(lang)
-    if device == "amd" and saved:
-        return "AMD GPU confirmed · " + ", ".join(saved)
-    return "Saved · " + ", ".join(saved) if saved else "Skipped · files exist"
+            group = [(i, v) for i, v in group if not v.with_suffix(f".{lang}.srt").exists()]
+            if not group:
+                continue
+            def process(items):
+                label = f"Video {items[0][0]+1}" if len(items) == 1 else f"Group of {len(items)} videos"
+                def progress(msg):
+                    note(f"{label} · {msg}")
+                    if "%" not in msg and "MB" not in msg:
+                        for i, _ in items:
+                            status(i, msg)
+                debug.add(f"{lang} · {len(items)} file(s) · {preset}")
+                try:
+                    run_group([v for _, v in items], exe, device, progress, stop, debug, preset, lang)
+                except InterruptedError:
+                    raise
+                except Exception as exc:
+                    debug.add(f"{lang} · {type(exc).__name__}")
+                    if len(items) == 1:
+                        i = items[0][0]
+                        failed.add(i)
+                        status(i, str(exc) or type(exc).__name__)
+                        return
+                    for i, v in items:
+                        if not v.with_suffix(f".{lang}.srt").exists():
+                            process([(i, v)])
+                        else:
+                            saved[i].append(lang)
+                    return
+                for i, _ in items:
+                    saved[i].append(lang)
+                    status(i, "Saved · " + ", ".join(saved[i]))
+            process(group)
+    for i, outputs in enumerate(saved):
+        if i in failed:
+            status(i, "Failed or incomplete · See diagnostics")
+        elif not outputs:
+            status(i, "Skipped · files exist")
+    return failed
