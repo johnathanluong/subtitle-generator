@@ -25,7 +25,9 @@ jobs:
           pyinstaller --onedir --windowed --name SubtitleGenerator app.py
           if ($LASTEXITCODE) { exit 1 }
           Copy-Item README.md,LICENSE dist/SubtitleGenerator
-          Copy-Item -Recurse (python -c "import PySide6,pathlib;print(pathlib.Path(PySide6.__file__).parent / 'licenses')") dist/SubtitleGenerator/Qt-licenses
+          curl.exe -fL --retry 3 https://raw.githubusercontent.com/qt/qtbase/v6.8.3/LICENSES/LGPL-3.0-only.txt -o dist/SubtitleGenerator/LGPL-3.0.txt
+          if ($LASTEXITCODE) { exit 1 }
+          python -c "import importlib.metadata as m, pathlib, shutil; [shutil.copyfile(f.locate(), pathlib.Path('dist/SubtitleGenerator') / (name+'-'+f.name)) for name in ['PySide6-Essentials','shiboken6'] for f in m.files(name) if f.name.lower().startswith(('license','copying')) and f.name.lower().endswith(('.txt','.md'))]"
       - name: Verify first-run archive with Windows tar
         run: |
           $url = python -c "import engine;print(engine.URL)"
