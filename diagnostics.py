@@ -155,3 +155,63 @@ def cpu_seconds(proc):
         return 0
     finally:
         kernel.CloseHandle(ct.c_void_p(handle))
+
+
+class DeviceMemory:
+    """Read one process's Windows GPU allocations, without per-operation tracing."""
+    def __init__(self, pid, directory, enabled=True):
+        self.pid = pid
+        self.path = directory / "device-memory.txt"
+        self.enabled = enabled
+        self.proc = None
+
+    def __enter__(self):
+        import os
+        if self.enabled and os.name == "nt" and isinstance(self.pid, int):
+            script = r"""
+            $ErrorActionPreference='Stop'
+            while (Get-Process -Id WORKER_ID -ErrorAction SilentlyContinue) {
+                $rows=Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUProcessMemory |
+                    Where-Object { $_.Name -like 'pid_WORKER_ID_*' }
+                $bytes=0
+                foreach ($r in $rows) { $bytes += [int64]$r.DedicatedUsage + [int64]$r.SharedUsage }
+                [Console]::WriteLine($bytes)
+                [Console]::Out.Flush()
+                Start-Sleep -Milliseconds 1200
+            }
+            """.replace("WORKER_ID", str(self.pid))
+            try:
+                with self.path.open("wb") as out:
+                    self.proc = subprocess.Popen(["powershell.exe", "-NoProfile", "-NonInteractive",
+                                                  "-Command", script], stdout=out, stderr=subprocess.DEVNULL,
+                                                 creationflags=subprocess.CREATE_NO_WINDOW)
+            except OSError:
+                pass
+        return self
+
+    def peak_mib(self):
+        if self.proc is None:
+            return 0
+        try:
+            values = self.path.read_bytes().splitlines()
+            return max((int(line) for line in values if line.isdigit()), default=0) // 1048576
+        except OSError:
+            return 0
+
+    def __exit__(self, *args):
+        if self.proc is not None:
+            self.proc.kill()
+            self.proc.wait()
+
+
+def xxl_device(log):
+    log.seek(0)
+    for line in log:
+        match = re.search(rb"Faster-Whisper-XXL[^\r\n]*running on:\s*(.*)", line, re.I)
+        if match:
+            banner = match[1].lower()
+            if b"cpu" in banner:
+                return "CPU"
+            if re.search(rb"\b(cuda|gpu|hip|amd|radeon)\b", banner):
+                return "GPU"
+    return "unknown"

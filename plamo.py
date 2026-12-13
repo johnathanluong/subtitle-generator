@@ -73,16 +73,23 @@ def offload_evidence(raw):
     return None
 
 
-def verify(log, native, proc, stop, debug):
+def verify(log, native, proc, stop, debug, memory=None):
     # Health can become ready before the async native logger flushes.
     for _ in range(25):
         engine.check(stop)
         if proc.poll() is not None:
             raise RuntimeError(f"PLaMo exited during verification · exit {proc.returncode}")
-        raw = log.read_bytes() + b"\n" + (native.read_bytes() if native.is_file() else b"")
+        raw = log.read_bytes()
+        try:
+            raw += b"\n" + native.read_bytes()
+        except OSError:
+            pass
         evidence = offload_evidence(raw)
         if evidence:
             debug.add("PLaMo · " + evidence)
+            return
+        if memory and memory.peak_mib() >= 1024:
+            debug.add(f"Vulkan0 requested · llama-server allocated {memory.peak_mib()} MiB GPU memory")
             return
         time.sleep(.2)
     debug.add(f"Server ready · startup log {len(raw)} bytes · "
@@ -201,7 +208,8 @@ def run(files, failed, status, note, stop, debug, sample=False):
                  "--log-colors", "off", "--log-verbosity", "3", "--log-file", native,
                  "--host", "127.0.0.1", "--port", str(port), "--api-key", key],
                 cwd=exe.parent, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc, \
+                diagnostics.DeviceMemory(proc.pid, Path(tmp)) as memory:
             try:
                 deadline = time.monotonic() + 180
                 while True:
@@ -215,7 +223,7 @@ def run(files, failed, status, note, stop, debug, sample=False):
                         break
                     except OSError:
                         time.sleep(.4)
-                verify(log, native, proc, stop, debug)
+                verify(log, native, proc, stop, debug, memory)
                 for i,video in pending:
                     try:
                         status(i, "PLaMo translation")

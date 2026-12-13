@@ -154,3 +154,23 @@ class Stability(unittest.TestCase):
     def test_failure_report(self):
         self.assertIn("Vulkan", diagnostics.setup_failure(RuntimeError("Vulkan placement unknown")))
         self.assertIn("1 removed",benchmark.timing_changes(PAIR,SRT))
+
+    def test_xxl_banner(self):
+        for name, expected in [(b"CPU","CPU"), (b"CUDA:0","GPU"), (b"AMD Radeon 890M","GPU")]:
+            stream = io.BytesIO(b"Standalone Faster-Whisper-XXL r245.4 running on: " + name)
+            self.assertEqual(diagnostics.xxl_device(stream),expected)
+        self.assertEqual(diagnostics.xxl_device(io.BytesIO(b"request cuda:0")), "unknown")
+
+    def test_vulkan_process_memory(self):
+        log = self.root/"log"
+        log.touch()
+        proc = Mock()
+        proc.poll.return_value = None
+        memory = Mock()
+        memory.peak_mib.return_value = 4500
+        debug = Mock()
+        plamo.verify(log,self.root/"native",proc,lambda:False,debug,memory)
+        self.assertIn("4500",debug.add.call_args.args[0])
+        log.write_bytes(b"offloaded 0/36 layers to GPU")
+        with self.assertRaises(RuntimeError):
+            plamo.verify(log,self.root/"native",proc,lambda:False,debug,memory)

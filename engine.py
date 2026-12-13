@@ -179,7 +179,8 @@ def invoke(exe, args, stop, diagnostic=None, report=None, detailed=False, watch=
             [exe, *args], cwd=exe.parent, stdin=subprocess.DEVNULL,
             stdout=log, stderr=subprocess.STDOUT,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            env={**os.environ, **extra, "PYINSTALLER_RESET_ENVIRONMENT": "1"}) as proc:
+            env={**os.environ, **extra, "PYINSTALLER_RESET_ENVIRONMENT": "1"}) as proc, \
+            diagnostics.DeviceMemory(proc.pid, output, diagnostic and not detailed) as gpu:
         stalled = None
         if watch is not None:
             watchdog = Watchdog(bool(diagnostic))
@@ -215,7 +216,7 @@ def invoke(exe, args, stop, diagnostic=None, report=None, detailed=False, watch=
                 report("Checking AMD activity and subtitle output")
             calls, fallback, tokens = diagnostics.evidence(log, trace)
             diagnostic.add(f"XXL exit={proc.returncode} / 0x{proc.returncode & 0xffffffff:08X}, "
-                           f"rocBLAS GEMM calls={calls}, CPU fallback marker={fallback}")
+                           f"rocBLAS GEMM calls={calls if detailed else 'trace disabled'}, CPU fallback marker={fallback}")
             if tokens:
                 diagnostic.add("Runtime markers: " + ", ".join(tokens))
             if stalled:
@@ -223,8 +224,12 @@ def invoke(exe, args, stop, diagnostic=None, report=None, detailed=False, watch=
             if proc.returncode:
                 raise RuntimeError("AMD failed · see diagnostics")
             loaded = diagnostics.gpu_loaded(log)
-            diagnostic.add(f"GPU model placement reported={loaded}")
-            if fallback or not (calls or (loaded and not detailed)):
+            banner = diagnostics.xxl_device(log)
+            peak = gpu.peak_mib()
+            diagnostic.add(f"XXL device={banner} · CT2 GPU placement={loaded} · "
+                           f"GPU allocation sampled={peak} MiB (0 if unavailable)")
+            placed = loaded or banner == "GPU" or peak >= 256
+            if fallback or banner == "CPU" or not (calls or (placed and not detailed)):
                 raise RuntimeError("AMD unverified · no output saved")
         if stalled:
             raise Stalled(stalled)

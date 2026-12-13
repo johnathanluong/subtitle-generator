@@ -1,18 +1,17 @@
 """CI smoke test with public sample audio, independent of the user's runtime."""
 from pathlib import Path
+import io
+import os
+from contextlib import contextmanager
+from unittest.mock import patch
 import shutil
 import subprocess
 import tempfile
 import urllib.request
 
+import diagnostics
 import engine
-import os
 import plamo
-
-
-
-from contextlib import contextmanager
-from unittest.mock import patch
 
 
 @contextmanager
@@ -48,7 +47,7 @@ def main():
                                     env={**os.environ,"CT2_VERBOSE":"1"}, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT)
             print(result.stdout.decode(errors="replace"))
-            print("CPU placement marker:", b"on device cpu:" in result.stdout.lower())
+            assert diagnostics.xxl_device(io.BytesIO(result.stdout)) == "CPU"
             result.check_returncode()
             for source in (first, second):
                 engine.publish(target / (source.stem + ".srt"), target / (source.stem + ".checked"))
