@@ -1,0 +1,51 @@
+name: Portable Windows
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  portable:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Test and freeze desktop app
+        run: |
+          pip install PySide6-Essentials==6.8.3 pyinstaller==6.14.2
+          if ($LASTEXITCODE) { exit 1 }
+          python -m unittest -v
+          if ($LASTEXITCODE) { exit 1 }
+          pyinstaller --onedir --windowed --name SubtitleGenerator app.py
+          if ($LASTEXITCODE) { exit 1 }
+          Copy-Item README.md,LICENSE dist/SubtitleGenerator
+          Copy-Item -Recurse (python -c "import PySide6,pathlib;print(pathlib.Path(PySide6.__file__).parent / 'licenses')") dist/SubtitleGenerator/Qt-licenses
+      - name: Verify first-run archive with Windows tar
+        run: |
+          $url = python -c "import engine;print(engine.URL)"
+          curl.exe -fL --retry 3 $url -o xxl.7z
+          if ($LASTEXITCODE) { exit 1 }
+          New-Item -ItemType Directory runtime
+          & "$env:SystemRoot/System32/tar.exe" -xf xxl.7z -C runtime
+          if ($LASTEXITCODE) { exit 1 }
+          python -c "import engine; assert engine.executable()"
+          if ($LASTEXITCODE) { exit 1 }
+          (Get-FileHash xxl.7z).Hash | Set-Content -Encoding ascii dist/SubtitleGenerator/xxl.sha256
+      - name: Launch packaged GUI
+        working-directory: dist/SubtitleGenerator
+        run: |
+          $p = Start-Process ./SubtitleGenerator.exe -ArgumentList '--smoke' -PassThru
+          if (!$p.WaitForExit(30000) -or $p.ExitCode -ne 0 -or !(Test-Path smoke.ok)) { throw 'Startup failed' }
+          Remove-Item smoke.ok
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SubtitleGenerator-Windows-x64
+          path: dist/SubtitleGenerator/
+          if-no-files-found: error
+          retention-days: 14

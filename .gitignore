@@ -1,0 +1,10 @@
+__pycache__/
+.venv/
+*.spec
+build/
+dist/
+*.bin
+*.srt
+*.log
+.DS_Store
+local-subtitle-generator.md

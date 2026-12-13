@@ -1,0 +1,61 @@
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import engine
+
+SRT = "1\n00:00:00,000 --> 00:00:01,000\nこんにちは\n"
+
+
+class TestBatch(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.video = Path(tmp.name) / "東京 trip.01.mp4"
+        self.video.touch()
+        self.ja = self.video.with_suffix(".ja.srt")
+        self.en = self.video.with_suffix(".en.srt")
+
+    def run_job(self, stop=lambda: False):
+        return engine.generate(self.video, Path("xxl"), "cpu", lambda msg: None, stop)
+
+    def fake(self, exe, args, stop):
+        self.assertEqual(args[0], self.video)
+        self.assertIn("large-v3", args)
+        directory = Path(args[args.index("--output_dir") + 1])
+        (directory / "result.srt").write_text(SRT, encoding="utf-8")
+
+    @patch("engine.invoke")
+    def test_pair(self, invoke):
+        invoke.side_effect = self.fake
+        self.run_job()
+        self.assertIn("transcribe", invoke.call_args_list[0].args[1])
+        self.assertIn("translate", invoke.call_args_list[1].args[1])
+        self.assertEqual(self.ja.read_text(encoding="utf-8"), SRT)
+        self.assertTrue(self.en.exists())
+
+    @patch("engine.invoke")
+    def test_resume(self, invoke):
+        self.ja.write_text("original")
+        invoke.side_effect = self.fake
+        self.run_job()
+        self.run_job()
+        invoke.assert_called_once()
+        self.assertEqual(self.ja.read_text(), "original")
+
+    def test_cancel(self):
+        with self.assertRaises(InterruptedError):
+            self.run_job(lambda: True)
+
+    def test_no_clobber(self):
+        self.ja.write_text(SRT, encoding="utf-8")
+        self.en.touch()
+        with self.assertRaises(FileExistsError):
+            engine.publish(self.ja, self.en)
+        self.assertEqual(self.en.stat().st_size, 0)
+
+    def test_invalid(self):
+        with self.assertRaises(ValueError):
+            engine.publish(self.video, self.en)
+        self.assertFalse(self.en.exists())
