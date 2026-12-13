@@ -6,6 +6,20 @@ import tempfile
 import urllib.request
 
 import engine
+import os
+import plamo
+
+
+
+from contextlib import contextmanager
+from unittest.mock import patch
+
+
+@contextmanager
+def patch_model(root):
+    # Exercise the actual pinned server download without fetching the 5.28 GB model.
+    with patch.multiple(plamo, ROOT=root, SERVER=root/"server", MODEL=root/"first.wav"):
+        yield
 
 
 def main():
@@ -17,6 +31,11 @@ def main():
         urllib.request.urlretrieve(
             "https://raw.githubusercontent.com/ggml-org/whisper.cpp/v1.9.6/samples/jfk.wav", first)
         shutil.copyfile(first, second)
+        with patch_model(root):
+            plamo.setup(lambda _: None, lambda: False)
+            server = next(plamo.SERVER.rglob("llama-server.exe"))
+            subprocess.run([server, "--log-verbosity", "3", "--log-colors", "off", "--log-file",
+                            root/"native.log", "--version"], cwd=server.parent, check=True, timeout=60)
         for preset in engine.PRESETS:
             target = root / preset
             target.mkdir()
@@ -25,7 +44,11 @@ def main():
                                      "--device", "cpu", "--compute_type", "int8", "--task", "transcribe",
                                      "--output_format", "srt", "--output_dir", target, "--beep_off",
                                      "--print_progress", *engine.options(preset)],
-                                    cwd=exe.parent, stdin=subprocess.DEVNULL, timeout=240)
+                                    cwd=exe.parent, stdin=subprocess.DEVNULL, timeout=240,
+                                    env={**os.environ,"CT2_VERBOSE":"1"}, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT)
+            print(result.stdout.decode(errors="replace"))
+            print("CPU placement marker:", b"on device cpu:" in result.stdout.lower())
             result.check_returncode()
             for source in (first, second):
                 engine.publish(target / (source.stem + ".srt"), target / (source.stem + ".checked"))

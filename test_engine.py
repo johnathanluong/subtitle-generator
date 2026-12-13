@@ -37,12 +37,12 @@ class TestBatch(unittest.TestCase):
 
     @patch("engine.invoke")
     def test_resume(self, invoke):
-        self.ja.write_text("original")
+        self.ja.write_text(SRT, encoding="utf-8")
         invoke.side_effect = self.fake
         self.run_job()
         self.run_job()
         invoke.assert_called_once()
-        self.assertEqual(self.ja.read_text(), "original")
+        self.assertEqual(self.ja.read_text(encoding="utf-8"), SRT)
 
     def test_cancel(self):
         with self.assertRaises(InterruptedError):

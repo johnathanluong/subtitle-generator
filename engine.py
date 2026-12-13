@@ -8,6 +8,8 @@ import tempfile
 import time
 import urllib.request
 
+import subtitles
+import diagnostics
 from progress import Monitor, download_status
 
 ROOT = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
@@ -51,8 +53,7 @@ def install(report, stop):
 
 def publish(source, target):
     text = source.read_text(encoding="utf-8-sig")
-    if not re.search(r"(?m)^\d+:\d\d:\d\d,\d{3} --> \d+:\d\d:\d\d,\d{3}[ \t]*\n[ \t]*\S", text):
-        raise ValueError("No usable subtitles detected")
+    subtitles.parse(text)
     with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as tmp:
         staged = Path(tmp.name)
     try:
@@ -117,14 +118,14 @@ class Finalizer:
         self.changed = self.sampled = time.monotonic()
         self.next_check = 0
 
-    def poll(self, monitor, log, trace):
+    def poll(self, monitor, log, trace, activity=0):
         now = time.monotonic()
         if now < self.next_check:
             return False
         self.next_check = now + 2
         files = tuple(sorted((size(p), p.name) for p in self.output.glob("*.srt")))
         count = sum(length > 0 for length, _ in files)
-        counters = size(log), size(trace), files, monitor.size if monitor else 0
+        counters = size(log), size(trace), files, monitor.size if monitor else 0, activity
         if self.last != counters:
             self.changed = now
             self.last = counters
@@ -140,6 +141,9 @@ class Finalizer:
             self.report("SRT written · waiting for XXL to exit" if count >= self.expected
                         else "XXL reported 100% · waiting for SRT")
         self.waiting = state
+        if not waiting and idle >= 600:
+            self.debug.add("XXL stalled · no process, log, model or output activity for 600s")
+            return True
         if waiting and idle >= 180:
             self.debug.add("XXL finalization timeout · 180s with no output or GPU trace growth")
             return True
@@ -165,9 +169,8 @@ def invoke(exe, args, stop, diagnostic=None, report=None, detailed=False, watch=
     extra = {}
     if diagnostic:
         import amd
-        import diagnostics
         trace = Path(args[args.index("--output_dir") + 1]) / "rocblas.log"
-        extra = amd.environment(exe, trace)
+        extra = amd.environment(exe, trace if detailed else None)
         diagnostic.add("Request: HIP (cuda API), float16, " + args[args.index("--task") + 1])
     output = Path(args[args.index("--output_dir") + 1])
     monitor = Monitor(exe.parent / "_models", args[args.index("--task") + 1], report) if report else None
@@ -182,16 +185,17 @@ def invoke(exe, args, stop, diagnostic=None, report=None, detailed=False, watch=
             watchdog = Watchdog(bool(diagnostic))
             watch.add(f"XXL PID {proc.pid} · " + ("HIP detailed trace" if diagnostic else "standard"))
         finalizer = None
-        if diagnostic and watch is None:
-            finalizer = Finalizer(output, args.index("--language"), diagnostic, report)
-            diagnostic.add(f"XXL PID {proc.pid} · HIP trace · waiting for subtitles")
+        if watch is None:
+            finalizer = Finalizer(output, args.index("--language"), diagnostic or diagnostics.Silent(), report)
+            if diagnostic:
+                diagnostic.add(f"XXL PID {proc.pid} · {'HIP trace' if detailed else 'HIP device check'}")
         while proc.poll() is None:
             if monitor:
                 monitor.poll(reader)
             if stop():
                 terminate(proc)
                 raise InterruptedError("Stopped")
-            if finalizer and finalizer.poll(monitor, log_path, trace):
+            if finalizer and finalizer.poll(monitor, log_path, output / "rocblas.log", diagnostics.cpu_seconds(proc)):
                 terminate(proc)
                 raise Stalled("XXL stopped responding during finalization")
             if watch is not None:
@@ -218,14 +222,14 @@ def invoke(exe, args, stop, diagnostic=None, report=None, detailed=False, watch=
                 raise Stalled(stalled)
             if proc.returncode:
                 raise RuntimeError("AMD failed · see diagnostics")
-            if fallback or not calls:
+            loaded = diagnostics.gpu_loaded(log)
+            diagnostic.add(f"GPU model placement reported={loaded}")
+            if fallback or not (calls or (loaded and not detailed)):
                 raise RuntimeError("AMD unverified · no output saved")
         if stalled:
             raise Stalled(stalled)
         if proc.returncode:
-            log.seek(max(0, log.tell() - 500))
-            raise RuntimeError(f"XXL exited with {proc.returncode}. " +
-                               log.read().decode(errors="replace").strip())
+            raise RuntimeError(f"XXL exited with code {proc.returncode}")
 
 
 PRESETS = {"Quality": (5, None), "Balanced": (3, 4), "Fast": (1, 8)}
@@ -254,29 +258,33 @@ def run_group(videos, exe, device, report, stop, diagnostic, preset, lang, detai
                 "--compute_type", "int8" if device == "cpu" else "float16",
                 "--task", TASKS[lang], "--output_format", "srt", "--output_dir", directory,
                 "--beep_off", "--print_progress", *options(preset)]
-        if benchmark:
-            invoke(exe, args, stop, diagnostic if device == "amd" else None, report,
-                   detailed=detailed, watch=diagnostic)
-        elif device == "amd":
-            try:
-                invoke(exe, args, stop, diagnostic, report, detailed=True)
-            except (InterruptedError, RuntimeError):
-                if not detailed:
-                    recover(directory, videos, lang, diagnostic)
-                raise
-        else:
-            invoke(exe, args, stop, report=report)
+        published = set()
+        try:
+            if benchmark:
+                invoke(exe, args, stop, diagnostic if device == "amd" else None, report,
+                       detailed=detailed, watch=diagnostic)
+            elif device == "amd":
+                invoke(exe, args, stop, diagnostic, report, detailed=detailed)
+            else:
+                invoke(exe, args, stop, report=report)
+            # After successful exit, commit complete outputs before honoring Stop.
+            results = list(Path(directory).glob("*.srt"))
+            if len(videos) == 1 and len(results) != 1:
+                raise ValueError("Expected one subtitle file from XXL")
+            for video in videos:
+                source = results[0] if len(videos) == 1 else Path(directory) / (video.stem + ".srt")
+                if not source.exists():
+                    raise ValueError("Missing group output")
+                publish(source, video.with_suffix(f".{lang}.srt"))
+                published.add(video)
+            if device == "amd":
+                diagnostic.add(f"{lang}: AMD placement verified · {len(videos)} valid SRT")
+        except Exception:
+            if not benchmark and not detailed:
+                recover(directory, [v for v in videos if v not in published], lang,
+                        diagnostic or diagnostics.Silent())
+            raise
         check(stop)
-        results = list(Path(directory).glob("*.srt"))
-        if len(videos) == 1 and len(results) != 1:
-            raise ValueError("Expected one subtitle file from XXL")
-        for video in videos:
-            source = results[0] if len(videos) == 1 else Path(directory) / (video.stem + ".srt")
-            if not source.exists():
-                raise ValueError("Missing group output")
-            publish(source, video.with_suffix(f".{lang}.srt"))
-        if device == "amd":
-            diagnostic.add(f"{lang}: AMD GPU confirmed · {len(videos)} valid SRT")
 
 
 def generate(video, exe, device, report, stop, diagnostic=None, preset="Balanced",
@@ -284,7 +292,7 @@ def generate(video, exe, device, report, stop, diagnostic=None, preset="Balanced
     saved = []
     for lang in languages:
         check(stop)
-        if video.with_suffix(f".{lang}.srt").exists():
+        if subtitles.existing(video, lang):
             continue
         run_group([video], exe, device, report, stop, diagnostic, preset, lang, detailed, benchmark)
         saved.append(lang)
@@ -293,10 +301,12 @@ def generate(video, exe, device, report, stop, diagnostic=None, preset="Balanced
     return ("AMD GPU confirmed · " if device == "amd" else "Saved · ") + ", ".join(saved)
 
 
-def groups(files, lang):
+def groups(files, lang, blocked=()):
     """Keep command lines short and avoid ambiguous output names."""
     batch, stems, length = [], set(), 0
     for i, video in enumerate(files):
+        if i in blocked:
+            continue
         if video.with_suffix(f".{lang}.srt").exists():
             continue
         if video.stem.casefold() in stems or length + len(str(video)) > 12000 or len(batch) == 16:
@@ -311,27 +321,39 @@ def groups(files, lang):
 
 
 def queue(files, exe, device, preset, languages, status, note, stop, debug):
-    failed = set()
+    mode = {("ja",): "plamo", ("en",): "en"}.get(tuple(languages), "both")
+    blocked, _, _ = subtitles.plan(files, mode)
+    failed = set(blocked)
+    for i, reason in blocked.items():
+        status(i, reason)
+        debug.add(f"Job {i+1} · {reason}")
+    if mode == "plamo":
+        failed_or_done = failed | {i for i, v in enumerate(files) if v.with_suffix(".en.srt").exists()}
+    else:
+        failed_or_done = failed
     saved = [[] for _ in files]
     for lang in languages:
-        for group in groups(files, lang):
+        for group in groups(files, lang, failed_or_done):
             check(stop)
             group = [(i, v) for i, v in group if not v.with_suffix(f".{lang}.srt").exists()]
             if not group:
                 continue
             def process(items):
-                label = f"Video {items[0][0]+1}" if len(items) == 1 else f"Group of {len(items)} videos"
+                active = 0
                 def progress(msg):
-                    note(f"{label} · {msg}")
-                    for i, _ in items:
-                        status(i, msg if len(items) == 1 else "Group · " + msg)
+                    nonlocal active
+                    if msg.startswith("Processing input "):
+                        active = min(len(items)-1, int(msg.split()[-1])-1)
+                    index = items[active][0]
+                    note(f"Video {index+1}/{len(files)} · {msg}")
+                    status(index, msg)
                 debug.add(f"{lang} · {len(items)} file(s) · {preset}")
                 try:
                     run_group([v for _, v in items], exe, device, progress, stop, debug, preset, lang)
                 except InterruptedError:
                     raise
                 except Exception as exc:
-                    debug.add(f"{lang} · {type(exc).__name__}")
+                    debug.add(f"{lang} · {diagnostics.setup_failure(exc)}")
                     if isinstance(exc, Stalled):
                         for i, _ in items:
                             failed.add(i)
@@ -352,6 +374,8 @@ def queue(files, exe, device, preset, languages, status, note, stop, debug):
                     status(i, "Saved · " + ", ".join(saved[i]))
             process(group)
     for i, outputs in enumerate(saved):
+        if i in blocked:
+            continue
         if i in failed:
             status(i, "Failed or incomplete · See diagnostics")
         elif not outputs:

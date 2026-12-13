@@ -8,3 +8,9 @@ dist/
 *.log
 .DS_Store
 local-subtitle-generator.md
+runtime/
+amd-downloads/
+amd-245-493/
+plamo/
+*.sqlite3*
+*.gguf

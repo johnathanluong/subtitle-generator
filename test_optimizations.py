@@ -116,8 +116,8 @@ class OptimizationTests(unittest.TestCase):
     def test_long_running_inference(self):
         with patch("engine.time.monotonic", side_effect=[0, 0, 1800]):
             finish = engine.Finalizer(self.root, 1, Mock(), Mock())
-            for _ in range(2):
-                self.assertFalse(finish.poll(Mock(at_end=False,size=0), self.root/"log", self.root/"trace"))
+            for seconds in (0, 1750):
+                self.assertFalse(finish.poll(Mock(at_end=False,size=0), self.root/"log", self.root/"trace", seconds))
 
     def test_recovery_does_not_publish(self):
         def interrupted(exe, args, *rest, **kwargs):

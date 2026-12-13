@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 
 from PySide6.QtCore import QThread, Signal, Qt, QTimer
-from PySide6.QtWidgets import (QDialog, QPlainTextEdit, QTabWidget, QApplication, QComboBox, QFileDialog, QHBoxLayout,
+from PySide6.QtWidgets import (QDialogButtonBox, QSpinBox, QFormLayout, QCheckBox, QDialog, QPlainTextEdit, QTabWidget, QApplication, QComboBox, QFileDialog, QHBoxLayout,
                                QLabel, QProgressBar, QListWidget, QMessageBox, QPushButton,
                                QVBoxLayout, QWidget)
 import engine
@@ -13,6 +13,7 @@ import amd
 import diagnostics
 import benchmark
 import plamo
+import subtitles
 
 
 class Batch(QThread):
@@ -29,11 +30,14 @@ class Batch(QThread):
         self.comparison = None
         stage = "XXL setup"
         try:
-            exe = engine.executable()
-            if not exe:
+            need_xxl = self.testing or self.benchmark or self.need_xxl
+            exe = engine.executable() if need_xxl else None
+            if not need_xxl:
+                debug.add("Skipping Whisper and HIP setup · no audio work pending")
+            elif not exe:
                 engine.install(note, stop)
                 exe = engine.executable()
-            if self.device == "amd":
+            if need_xxl and self.device == "amd":
                 debug.add(amd.VERSION)
                 stage = "AMD runtime preparation"
                 def setup_note(msg):
@@ -50,8 +54,8 @@ class Batch(QThread):
             languages = ("en",) if self.mode == "en" else ("ja", "en")
             if self.benchmark:
                 stage = "Benchmark"
-                self.comparison = benchmark.run(self.files[0], exe, self.device, languages, note, stop, debug)
-                summary = f"Benchmark · {len(self.comparison[1])}/3 presets completed"
+                self.comparison = benchmark.run(self.files[0], exe, self.device, languages, note, stop, debug, **self.options)
+                summary = f"Benchmark · {len(set(self.comparison[1]) & set(engine.PRESETS))}/3 presets completed"
             elif self.testing:
                 stage = "GPU test"
                 amd.test_clip(self.files[0], exe, note, stop, debug, self.preset)
@@ -221,6 +225,10 @@ class Window(QWidget):
         self.last_report = report
         self.details.setEnabled(True)
         self.note.setText(summary)
+        if "failed ·" in summary and not self.worker.benchmark and not self.worker.testing:
+            for i in range(self.queue.count()):
+                if "PLaMo" in self.queue.item(i).text():
+                    self.update_status(i, "PLaMo failed · See diagnostics")
         if self.worker.comparison:
             self.compare()
         elif self.worker.testing or self.worker.benchmark:
@@ -267,27 +275,54 @@ class Window(QWidget):
             return
         if testing:
             self.mode.setCurrentIndex(self.mode.findData("amd"))
-        if not self.files or not self.mode.currentData():
+        need_xxl = testing or benchmarking
+        need_plamo = False
+        if not need_xxl:
+            _, need_xxl, need_plamo = subtitles.plan(self.files, self.output.currentData())
+        self.worker.need_xxl = need_xxl
+        if not self.files or (need_xxl and not self.mode.currentData()):
             self.note.setText("Add a video with speech at the start, then test AMD or choose a device.")
             return
         if benchmarking:
-            passes = "English only" if self.output.currentData() == "en" else "Japanese and English"
-            if QMessageBox.question(self, "Compare all three Whisper presets",
-                    f"Run {passes} on the first 30 seconds of the first video? "
-                    "Choose a clip with clear speech. This may take several minutes. "
-                    "The benchmark uses direct Whisper translation and leaves existing files untouched.") != QMessageBox.Yes:
+            dialog = QDialog(self)
+            dialog.setWindowTitle("Benchmark first video · temporary subtitles")
+            form = QFormLayout(dialog)
+            offset = QSpinBox()
+            offset.setRange(0, 86400)
+            offset.setSuffix(" s")
+            length = QSpinBox()
+            length.setRange(10, 90)
+            length.setValue(30)
+            length.setSuffix(" s")
+            warm = QCheckBox("Run one untimed warm-up")
+            include = QCheckBox("Also test PLaMo on one Japanese transcript")
+            include.setChecked(self.output.currentData() == "plamo")
+            include.setEnabled(self.output.currentData() != "en")
+            form.addRow(QLabel("Choose a section with clear speech. All three presets use the same audio."))
+            form.addRow("Start time", offset)
+            form.addRow("Length", length)
+            form.addRow(warm)
+            form.addRow(include)
+            buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+            buttons.accepted.connect(dialog.accept)
+            buttons.rejected.connect(dialog.reject)
+            form.addRow(buttons)
+            if not dialog.exec():
                 return
-        elif not testing and self.output.currentData() == "plamo" and not plamo.ready():
+            need_plamo = include.isChecked()
+            self.worker.options = dict(offset=offset.value(), length=length.value(),
+                                       warm=warm.isChecked(), include_plamo=need_plamo)
+        if need_plamo and not plamo.ready():
             if QMessageBox.question(self, "Optional PLaMo 3 Translate 8B",
                     'Download 5.32 GB of model and Vulkan runtime files? Review the '
                     '<a href="https://huggingface.co/pfnet/plamo-3-translate-8b-GGUF">PLaMo Community License</a> '
                     'before proceeding. Existing Japanese SRTs will be reused.') != QMessageBox.Yes:
                 return
-        if not engine.executable() and QMessageBox.question(
+        if need_xxl and not engine.executable() and QMessageBox.question(
                 self, "First run", "Download and run Faster Whisper XXL from Purfview on GitHub "
                 "and let it fetch Large-v3? Downloads total about 4.5 GB.") != QMessageBox.Yes:
             return
-        if self.mode.currentData() == "amd" and not amd.DEST.exists():
+        if need_xxl and self.mode.currentData() == "amd" and not amd.DEST.exists():
             if QMessageBox.question(self, "Experimental AMD runtime",
                     "Download 1.32 GB from OpenNMT and AMD and create an isolated copy of XXL? "
                     "Allow 10 GB extra free space. No driver changes. The GPU test uses the first "

@@ -45,7 +45,7 @@ def evidence(log, trace):
     fallback = False
     log.seek(0)
     for line in log:
-        if re.search(rb"fall(?:ing)? back to cpu|device[:= ]+cpu|running on cpu", line, re.I):
+        if re.search(rb"fall(?:ing)? back to cpu|device[:= ]+cpu|running on:? cpu|on device cpu:\d+", line, re.I):
             fallback = True
         for token in re.findall(rb"\b(?:hipError\w+|rocblas_status_\w+|gfx[0-9a-f]{3,4}|"
                                 rb"WinError \d+|[\w]+Error|[\w-]+\.dll)\b", line):
@@ -114,9 +114,44 @@ def setup_failure(exc):
     frames = traceback.extract_tb(exc.__traceback__)
     location = " > ".join(f"{Path(f.filename).name}:{f.lineno} {f.name}" for f in frames[-5:])
     detail = f"{type(exc).__name__} at {location}"
-    if isinstance(exc, ValueError):
+    if isinstance(exc, (ValueError, RuntimeError, TimeoutError, ConnectionError)) and not isinstance(exc, UnicodeError):
         message = re.sub(r"(?i)https?://\S+|[a-z]:[\\/].*|\\\\.*", "[redacted]", str(exc))
         detail += " · " + message[:260]
+    for attr in ("errno", "code", "returncode"):
+        if isinstance(getattr(exc, attr, None), int):
+            detail += f" · {attr}={getattr(exc, attr)}"
     if getattr(exc, "winerror", None):
         detail += f" · Windows error {exc.winerror}"
     return detail
+
+
+class Silent:
+    def add(self, message):
+        pass
+
+
+def gpu_loaded(log):
+    """CT2 logs placement only after loading. ROCm uses the cuda device enum."""
+    log.seek(0)
+    return any(re.search(rb"Loaded model .+ on device (?:cuda|hip):\d+\b", line, re.I)
+               for line in log)
+
+
+def cpu_seconds(proc):
+    """Coarse cumulative work indicator for long jobs without log output."""
+    import ctypes as ct
+    import os
+    if os.name != "nt" or not isinstance(proc.pid, int):
+        return 0
+    kernel = ct.windll.kernel32
+    kernel.OpenProcess.restype = ct.c_void_p
+    handle = kernel.OpenProcess(0x1000, False, proc.pid)
+    if not handle:
+        return 0
+    try:
+        values = [ct.c_ulonglong() for _ in range(4)]
+        if kernel.GetProcessTimes(ct.c_void_p(handle), *(ct.byref(v) for v in values)):
+            return (values[2].value + values[3].value) // 10000000
+        return 0
+    finally:
+        kernel.CloseHandle(ct.c_void_p(handle))

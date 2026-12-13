@@ -22,6 +22,7 @@ class Monitor:
         self.tail = b""
         self.last = None
         self.at_end = False
+        self.file_index = -1
         self.size = model_bytes(folder)
         self.next_check = 0
         self.emit("Starting XXL · " + ("Model file found" if self.size >= 3_000_000_000
@@ -44,23 +45,40 @@ class Monitor:
             self.size = size
         if not data:
             return
-        raw = self.tail + data
-        self.tail = re.split(rb"[\r\n]", raw)[-1][-256:]
-        records = re.split(rb"[\r\n]", raw)
-        for line in reversed(records):
-            match = re.search(rb"(?<![\d.])(\d{1,3})(?:\.\d+)?\s*%", line)
-            if match and int(match[1]) <= 100:
-                label = self.task
-                if re.search(rb"model\.bin|download|fetching|\.json|[kmg]i?b/s", line, re.I):
-                    label = "Downloading model files"
-                self.emit(f"{label} · {int(match[1])}%")
-                return
-            if re.search(rb"loading (?:the )?model|loading large-v3", line, re.I):
-                self.emit("Loading Large-v3")
-                return
-            if b"download" in line.lower():
-                self.emit("Downloading model files")
-                return
+        records = re.split(rb"[\r\n]", self.tail + data)
+        self.tail = records.pop()[-512:]
+        for line in records:
+            self.parse(line)
+        # A progress bar can be flushed without a line ending.
+        if b"%" in self.tail:
+            self.parse(self.tail)
+
+    def parse(self, line):
+        line = re.sub(rb"\x1b\[[0-9;]*m", b"", line).strip()
+        if line.lower().startswith(b"starting to process:"):
+            self.file_index += 1
+            self.emit(f"Processing input {self.file_index+1}")
+            return
+        if b"subtitles are written" in line.lower():
+            self.emit("SRT written")
+            self.at_end = True
+            return
+        if re.search(rb"model\.bin|download|fetching|\.json|[kmg]i?b/s", line, re.I):
+            label = "Downloading model files"
+        elif re.search(rb"\bvad\b|voice activity|silero", line, re.I):
+            label = "Detecting speech"
+        elif re.search(rb"loading (?:the )?model|loading large-v3", line, re.I):
+            self.emit("Loading Large-v3")
+            return
+        elif re.match(rb"^(?:transcrib\w*[: ]+|translat\w*[: ]+)?\s*\d{1,3}(?:\.\d+)?%\s*\|", line, re.I):
+            label = self.task
+        else:
+            return
+        match = re.search(rb"(?<![\d.])(\d{1,3})(?:\.\d+)?\s*%", line)
+        if match and int(match[1]) <= 100:
+            self.emit(f"{label} · {int(match[1])}%")
+        else:
+            self.emit(label)
 
 
 def download_status(label, written, total):
