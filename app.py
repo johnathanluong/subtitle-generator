@@ -14,6 +14,7 @@ import diagnostics
 import benchmark
 import plamo
 import subtitles
+import segments
 
 
 class Batch(QThread):
@@ -64,11 +65,18 @@ class Batch(QThread):
                 stage = "Generation"
                 if self.mode == "plamo":
                     languages = ("ja",)
-                failed = engine.queue(self.files, exe, self.device, self.preset, languages,
-                                      self.status.emit, note, stop, debug)
+                targets = self.files
+                if self.segmented:
+                    stage = "Short segments"
+                    failed = segments.queue(self.files, exe, self.device, self.preset, self.mode,
+                                            languages, self.status.emit, note, stop, debug)
+                    targets = [segments.output_for(v) for v in self.files]
+                else:
+                    failed = engine.queue(self.files, exe, self.device, self.preset, languages,
+                                          self.status.emit, note, stop, debug)
                 if self.mode == "plamo":
                     stage = "PLaMo translation"
-                    plamo.run(self.files, failed, self.status.emit, note, stop, debug)
+                    plamo.run(targets, failed, self.status.emit, note, stop, debug)
                 summary = f"Queue finished · {len(failed)} failed · See diagnostics"
         except InterruptedError:
             summary = "Stopped"
@@ -105,6 +113,7 @@ class Window(QWidget):
         self.output.addItem("Japanese + English", "both")
         self.output.addItem("English only", "en")
         self.output.addItem("Japanese + English · PLaMo (Vulkan)", "plamo")
+        self.output.setCurrentIndex(self.output.findData("plamo"))
         settings.addWidget(QLabel("Preset"))
         settings.addWidget(self.preset)
         settings.addWidget(QLabel("Output"))
@@ -114,6 +123,9 @@ class Window(QWidget):
         self.bench.clicked.connect(lambda: self.toggle(benchmarking=True))
         settings.addWidget(self.bench)
         layout.addLayout(settings)
+        self.segmented = QCheckBox("Short segments · write separate .segmented subtitles")
+        self.segmented.setToolTip("Split full videos near pauses and reset Whisper context for each clip. Keeps the original SRT files.")
+        layout.addWidget(self.segmented)
         actions = QHBoxLayout()
         self.add = QPushButton("＋ Add videos")
         self.add.clicked.connect(self.choose)
@@ -146,6 +158,7 @@ class Window(QWidget):
         self.mode.addItem("CPU · compatible test mode", "cpu")
         self.mode.addItem("NVIDIA CUDA", "cuda")
         self.mode.addItem("AMD ROCm · experimental", "amd")
+        self.mode.setCurrentIndex(self.mode.findData("amd"))
         self.test = QPushButton("Test AMD GPU")
         self.test.clicked.connect(lambda: self.toggle(True))
         self.details = QPushButton("Diagnostics")
@@ -278,7 +291,8 @@ class Window(QWidget):
         need_xxl = testing or benchmarking
         need_plamo = False
         if not need_xxl:
-            _, need_xxl, need_plamo = subtitles.plan(self.files, self.output.currentData())
+            planner = segments.prepare if self.segmented.isChecked() else subtitles.plan
+            _, need_xxl, need_plamo = planner(self.files, self.output.currentData())
         self.worker.need_xxl = need_xxl
         if not self.files or (need_xxl and not self.mode.currentData()):
             self.note.setText("Add a video with speech at the start, then test AMD or choose a device.")
@@ -316,7 +330,7 @@ class Window(QWidget):
             if QMessageBox.question(self, "Optional PLaMo 3 Translate 8B",
                     'Download 5.32 GB of model and Vulkan runtime files? Review the '
                     '<a href="https://huggingface.co/pfnet/plamo-3-translate-8b-GGUF">PLaMo Community License</a> '
-                    'before proceeding. Existing Japanese SRTs will be reused.') != QMessageBox.Yes:
+                    'before proceeding. Existing Japanese SRTs for the selected mode will be reused.') != QMessageBox.Yes:
                 return
         if need_xxl and not engine.executable() and QMessageBox.question(
                 self, "First run", "Download and run Faster Whisper XXL from Purfview on GitHub "
@@ -328,6 +342,7 @@ class Window(QWidget):
                     "Allow 10 GB extra free space. No driver changes. The GPU test uses the first "
                     "30 seconds of the first video and discards test subtitles.") != QMessageBox.Yes:
                 return
+        self.worker.segmented = self.segmented.isChecked()
         self.worker.testing = testing
         self.worker.benchmark = benchmarking
         self.worker.preset = self.preset.currentText()
@@ -341,7 +356,7 @@ class Window(QWidget):
         self.elapsed.show()
         self.tick()
         self.timer.start(1000)
-        for widget in (self.preset, self.output, self.bench, self.test, self.mode, self.clear, self.add):
+        for widget in (self.segmented, self.preset, self.output, self.bench, self.test, self.mode, self.clear, self.add):
             widget.setEnabled(False)
         self.start.setText("Stop queue")
         self.worker.files = self.files.copy()
@@ -349,7 +364,7 @@ class Window(QWidget):
         self.worker.start()
 
     def finished(self):
-        for widget in (self.preset, self.output, self.bench, self.test, self.mode, self.clear, self.add, self.start):
+        for widget in (self.segmented, self.preset, self.output, self.bench, self.test, self.mode, self.clear, self.add, self.start):
             widget.setEnabled(True)
         self.start.setText("Generate subtitles")
 
@@ -385,6 +400,8 @@ if __name__ == "__main__":
         window.started = window.changed = time.monotonic()
         window.update_status(-1, "Transcribing Japanese · 42%")
         window.tick()
+        if window.output.currentData() != "plamo" or window.mode.currentData() != "amd":
+            sys.exit(1)
         if window.preset.currentText() != "Balanced" or window.output.count() != 3:
             sys.exit(1)
         if window.queue.count() != 1 or window.bar.value() != 42:

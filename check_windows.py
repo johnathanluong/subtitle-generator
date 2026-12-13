@@ -12,6 +12,9 @@ import urllib.request
 import diagnostics
 import engine
 import plamo
+import segments
+import subtitles
+import wave
 
 
 @contextmanager
@@ -19,6 +22,27 @@ def patch_model(root):
     # Exercise the actual pinned server download without fetching the 5.28 GB model.
     with patch.multiple(plamo, ROOT=root, SERVER=root/"server", MODEL=root/"first.wav"):
         yield
+
+
+def check_segments(exe, root, source):
+    # Exercise extraction, segmentation, real XXL multi-input inference and merging.
+    video = root/"speech.wav"
+    with wave.open(str(source)) as audio, wave.open(str(video), "wb") as output:
+        output.setparams(audio.getparams())
+        data = audio.readframes(audio.getnframes())
+        pause = bytes(audio.getframerate()*audio.getnchannels()*audio.getsampwidth())
+        output.writeframes((data + pause)*4)
+    original = engine.arguments
+    def tiny_args(*args):
+        flags = original(*args)
+        flags[flags.index("--language")+1] = "en"
+        flags[flags.index("--model")+1] = "tiny"
+        return flags
+    dest = segments.output_for(video)
+    with patch.object(engine,"arguments",tiny_args), patch.object(segments,"CACHE",root/"cache"):
+        segments.transcribe(video,dest,exe,"cpu","Balanced",("ja",),print,lambda:False,diagnostics.Silent())
+    rows = subtitles.parse(dest.with_suffix(".ja.srt").read_text(encoding="utf-8"))
+    assert subtitles.milliseconds(subtitles.TIMING.fullmatch(rows[-1][1]).groups()[4:]) > 30000
 
 
 def main():
@@ -51,6 +75,8 @@ def main():
             result.check_returncode()
             for source in (first, second):
                 engine.publish(target / (source.stem + ".srt"), target / (source.stem + ".checked"))
+
+        check_segments(exe, root, first)
 
 
 if __name__ == "__main__":

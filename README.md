@@ -3,11 +3,19 @@
 Portable Windows x64 preview for Japanese videos. Download **SubtitleGenerator-Windows-x64** from the latest successful [Actions run](https://github.com/johnathanluong/subtitle-generator/actions/workflows/windows.yml). Sign in to GitHub to download artifacts. Extract the whole ZIP to a new writable folder on Windows 11. Keep the executable and its supporting folders together.
 
 1. Launch **SubtitleGenerator.exe**. Add or drop videos.
-2. Choose **CPU**, **NVIDIA CUDA**, or **AMD ROCm · experimental**. Run the AMD test below before trying a full queue on Radeon.
+2. The startup defaults are **AMD ROCm · experimental**, **Balanced**, and **Japanese + English · PLaMo (Vulkan)**. CPU, NVIDIA CUDA and direct Whisper translation remain available. Run the AMD test below before trying a full queue on Radeon.
 3. Click **Generate subtitles**. On first use, allow about 4.5 GB of downloads and at least 10 GB of free space. The app checks the XXL archive against the digest recorded by the build. XXL manages the Large-v3 download. Keep the runtime folder for future runs.
 4. Look for `movie.ja.srt` and `movie.en.srt` next to the video. Double-click a row to open its folder. Hover over failed rows for details.
 
-Start with a short clip. The default runs two independent Faster Whisper XXL Large-v3 passes over the audio. English uses direct Whisper translation. Timing may differ between languages. Completed PLaMo cues are checkpointed in the portable plamo folder until publication. Restart with the same Japanese SRT to resume. Checkpoints contain translated text. Existing SRTs are checked for syntax and age, never overwritten. Move malformed or older files aside after review. Videos sharing an output filename in a queue are flagged. A valid SRT may still be unrelated or incomplete, so check externally supplied subtitles. Test offline after initial downloads.
+Start with a short clip. PLaMo uses one Large-v3 Japanese pass and retains its cue times. Selecting Japanese + English without PLaMo runs two independent Whisper passes whose timings can differ. Completed PLaMo cues are checkpointed in the portable plamo folder until publication. Restart with the same Japanese SRT to resume. Checkpoints contain translated text. Existing SRTs are checked for syntax and age, never overwritten. Move malformed or older files aside after review. Videos sharing an output filename in a queue are flagged. A valid SRT may still be unrelated or incomplete, so check externally supplied subtitles. Test offline after initial downloads.
+
+## Short segments
+
+Check **Short segments** before generating to compare fresh transcription with an earlier result. The app leaves `movie.ja.srt` and `movie.en.srt` alone and writes `movie.segmented.ja.srt` and `movie.segmented.en.srt`. Select the segmented English file explicitly in your player. Existing segmented files are reused. Move them aside to regenerate another take.
+
+FFmpeg decodes 16 kHz mono PCM. The app looks for pauses of at least 350 ms below −38 dB near each 25-second cut. When no pause is found, it extends context to 1.5 seconds on each side of the cut. Each WAV is a separate Whisper input, with up to 16 inputs per XXL process. Timestamps are offset back to the video timeline, overlapping predictions are reconciled and cues renumbered. Check dialogue near the joins. Automatic cuts may differ from manually chosen benchmark offsets and recognition can still vary.
+
+Temporary audio is deleted after processing. Completed groups leave local text checkpoints under `segment-cache` until their merged SRT is saved. Relaunch the same job to reuse matching checkpoints. Benchmark and Test AMD GPU continue to use their own short samples.
 
 ## Presets and benchmark
 

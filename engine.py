@@ -252,17 +252,21 @@ def options(preset):
     return flags
 
 
+def arguments(videos, device, preset, lang, directory):
+    return [*videos, "--language", "ja", "--model", "large-v3",
+                "--device", "cuda" if device == "amd" else device,
+                "--compute_type", "int8" if device == "cpu" else "float16",
+                "--task", TASKS[lang], "--output_format", "srt", "--output_dir", directory,
+                "--beep_off", "--print_progress", *options(preset)]
+
+
 def run_group(videos, exe, device, report, stop, diagnostic, preset, lang, detailed=False, benchmark=False):
     check(stop)
     if device == "amd" and diagnostic is None:
         raise ValueError("Missing AMD diagnostics")
     report("Transcribing Japanese" if lang == "ja" else "Translating to English")
     with tempfile.TemporaryDirectory() as directory:
-        args = [*videos, "--language", "ja", "--model", "large-v3",
-                "--device", "cuda" if device == "amd" else device,
-                "--compute_type", "int8" if device == "cpu" else "float16",
-                "--task", TASKS[lang], "--output_format", "srt", "--output_dir", directory,
-                "--beep_off", "--print_progress", *options(preset)]
+        args = arguments(videos, device, preset, lang, directory)
         published = set()
         try:
             if benchmark:

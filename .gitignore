@@ -14,3 +14,4 @@ amd-245-493/
 plamo/
 *.sqlite3*
 *.gguf
+segment-cache/
