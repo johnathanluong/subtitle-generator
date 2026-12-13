@@ -81,7 +81,12 @@ def run(files, failed, status, note, stop, debug):
     pending = [(i,v) for i,v in enumerate(files) if i not in failed and not v.with_suffix(".en.srt").exists()]
     if not pending:
         return
-    setup(note, stop)
+    debug.add("Japanese input ready · preparing PLaMo")
+    def stage(message):
+        note(message)
+        for index, _ in pending:
+            status(index, message)
+    setup(stage, stop)
     exe = next(SERVER.rglob("llama-server.exe"))
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -104,7 +109,7 @@ def run(files, failed, status, note, stop, debug):
         if result.get("stopped_limit") or result.get("truncated"):
             raise ValueError("Translation truncated")
         return result["content"]
-    note("Loading PLaMo on Vulkan")
+    stage("Loading PLaMo on Vulkan")
     with tempfile.TemporaryDirectory() as tmp:
         log = Path(tmp) / "server.log"
         with log.open("wb") as out, subprocess.Popen(
@@ -130,7 +135,10 @@ def run(files, failed, status, note, stop, debug):
                     try:
                         status(i, "PLaMo translation")
                         source = video.with_suffix(".ja.srt").read_text(encoding="utf-8-sig")
-                        translated = translate(source, complete, note, stop)
+                        def progress(message):
+                            status(i, message)
+                            note(message)
+                        translated = translate(source, complete, progress, stop)
                         path = Path(tmp) / "translated.srt"
                         path.write_text(translated, encoding="utf-8")
                         engine.publish(path, video.with_suffix(".en.srt"))

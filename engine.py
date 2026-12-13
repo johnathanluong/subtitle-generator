@@ -108,13 +108,66 @@ def size(path):
         return 0
 
 
+class Finalizer:
+    """Limit a stalled shutdown without timing out active or long inference."""
+    def __init__(self, output, expected, debug, report):
+        self.output, self.expected = output, expected
+        self.debug, self.report = debug, report
+        self.last = self.waiting = None
+        self.changed = self.sampled = time.monotonic()
+        self.next_check = 0
+
+    def poll(self, monitor, log, trace):
+        now = time.monotonic()
+        if now < self.next_check:
+            return False
+        self.next_check = now + 2
+        files = tuple(sorted((size(p), p.name) for p in self.output.glob("*.srt")))
+        count = sum(length > 0 for length, _ in files)
+        counters = size(log), size(trace), files, monitor.size if monitor else 0
+        if self.last != counters:
+            self.changed = now
+            self.last = counters
+        idle = int(now - self.changed)
+        # A 100% reading can belong to an individual file in a multi-video run.
+        waiting = count >= self.expected or (self.expected == 1 and monitor and monitor.at_end)
+        state = (bool(waiting), count)
+        if state != self.waiting or now - self.sampled >= 30:
+            self.debug.add(f"XXL running · SRT {count}/{self.expected} · log {counters[0]} B · "
+                           f"GPU trace {counters[1]} B · unchanged {idle}s")
+            self.sampled = now
+        if state != self.waiting and waiting and self.report:
+            self.report("SRT written · waiting for XXL to exit" if count >= self.expected
+                        else "XXL reported 100% · waiting for SRT")
+        self.waiting = state
+        if waiting and idle >= 180:
+            self.debug.add("XXL finalization timeout · 180s with no output or GPU trace growth")
+            return True
+        return False
+
+
+def recover(directory, videos, lang, debug):
+    """Keep interrupted output separate from validated subtitles and resume inputs."""
+    for video in videos:
+        src = Path(directory) / (video.stem + ".srt")
+        if not size(src):
+            continue
+        try:
+            with tempfile.NamedTemporaryFile(dir=video.parent, prefix=f"{video.stem}.{lang}.",
+                                             suffix=".recovered.srt", delete=False) as out:
+                out.write(src.read_bytes())
+            debug.add(f"Saved unverified {lang} recovery copy beside video · review before use")
+        except OSError as exc:
+            debug.add(f"Recovery copy failed · {type(exc).__name__}")
+
+
 def invoke(exe, args, stop, diagnostic=None, report=None, detailed=False, watch=None):
     extra = {}
     if diagnostic:
         import amd
         import diagnostics
         trace = Path(args[args.index("--output_dir") + 1]) / "rocblas.log"
-        extra = amd.environment(exe, trace, detailed)
+        extra = amd.environment(exe, trace)
         diagnostic.add("Request: HIP (cuda API), float16, " + args[args.index("--task") + 1])
     output = Path(args[args.index("--output_dir") + 1])
     monitor = Monitor(exe.parent / "_models", args[args.index("--task") + 1], report) if report else None
@@ -128,12 +181,19 @@ def invoke(exe, args, stop, diagnostic=None, report=None, detailed=False, watch=
         if watch is not None:
             watchdog = Watchdog(bool(diagnostic))
             watch.add(f"XXL PID {proc.pid} · " + ("HIP detailed trace" if diagnostic else "standard"))
+        finalizer = None
+        if diagnostic and watch is None:
+            finalizer = Finalizer(output, args.index("--language"), diagnostic, report)
+            diagnostic.add(f"XXL PID {proc.pid} · HIP trace · waiting for subtitles")
         while proc.poll() is None:
             if monitor:
                 monitor.poll(reader)
             if stop():
                 terminate(proc)
                 raise InterruptedError("Stopped")
+            if finalizer and finalizer.poll(monitor, log_path, trace):
+                terminate(proc)
+                raise Stalled("XXL stopped responding during finalization")
             if watch is not None:
                 counters = (size(log_path), size(trace) if diagnostic else 0, monitor.size if monitor else 0)
                 stalled = watchdog.observe(time.monotonic(), counters, watch)
@@ -146,9 +206,12 @@ def invoke(exe, args, stop, diagnostic=None, report=None, detailed=False, watch=
             except subprocess.TimeoutExpired:
                 pass
         if diagnostic:
+            diagnostic.add(f"XXL process exited · SRT files {len(list(output.glob('*.srt')))}")
+            if report:
+                report("Checking AMD activity and subtitle output")
             calls, fallback, tokens = diagnostics.evidence(log, trace)
             diagnostic.add(f"XXL exit={proc.returncode} / 0x{proc.returncode & 0xffffffff:08X}, "
-                           f"rocBLAS GEMM {'calls' if detailed else 'profiles'}={calls}, CPU fallback marker={fallback}")
+                           f"rocBLAS GEMM calls={calls}, CPU fallback marker={fallback}")
             if tokens:
                 diagnostic.add("Runtime markers: " + ", ".join(tokens))
             if stalled:
@@ -195,7 +258,12 @@ def run_group(videos, exe, device, report, stop, diagnostic, preset, lang, detai
             invoke(exe, args, stop, diagnostic if device == "amd" else None, report,
                    detailed=detailed, watch=diagnostic)
         elif device == "amd":
-            invoke(exe, args, stop, diagnostic, report, detailed=detailed)
+            try:
+                invoke(exe, args, stop, diagnostic, report, detailed=True)
+            except (InterruptedError, RuntimeError):
+                if not detailed:
+                    recover(directory, videos, lang, diagnostic)
+                raise
         else:
             invoke(exe, args, stop, report=report)
         check(stop)
@@ -255,9 +323,8 @@ def queue(files, exe, device, preset, languages, status, note, stop, debug):
                 label = f"Video {items[0][0]+1}" if len(items) == 1 else f"Group of {len(items)} videos"
                 def progress(msg):
                     note(f"{label} · {msg}")
-                    if "%" not in msg and "MB" not in msg:
-                        for i, _ in items:
-                            status(i, msg)
+                    for i, _ in items:
+                        status(i, msg if len(items) == 1 else "Group · " + msg)
                 debug.add(f"{lang} · {len(items)} file(s) · {preset}")
                 try:
                     run_group([v for _, v in items], exe, device, progress, stop, debug, preset, lang)
@@ -265,6 +332,10 @@ def queue(files, exe, device, preset, languages, status, note, stop, debug):
                     raise
                 except Exception as exc:
                     debug.add(f"{lang} · {type(exc).__name__}")
+                    if isinstance(exc, Stalled):
+                        for i, _ in items:
+                            failed.add(i)
+                        return
                     if len(items) == 1:
                         i = items[0][0]
                         failed.add(i)

@@ -21,6 +21,7 @@ class Monitor:
         self.report = report
         self.tail = b""
         self.last = None
+        self.at_end = False
         self.size = model_bytes(folder)
         self.next_check = 0
         self.emit("Starting XXL · " + ("Model file found" if self.size >= 3_000_000_000
@@ -28,6 +29,7 @@ class Monitor:
 
     def emit(self, msg):
         if msg != self.last:
+            self.at_end = msg == f"{self.task} · 100%"
             self.report(msg)
             self.last = msg
 

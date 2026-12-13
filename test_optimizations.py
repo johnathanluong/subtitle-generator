@@ -30,9 +30,11 @@ class OptimizationTests(unittest.TestCase):
             if batch:
                 self.assertEqual(args[args.index("--batch_size")+1], batch)
 
-    def test_aggregate_logging(self):
-        self.assertEqual(amd.environment(self.exe, "trace")["ROCBLAS_LAYER"], "4")
-        self.assertEqual(amd.environment(self.exe, "trace", True)["ROCBLAS_LAYER"], "1")
+    def test_generation_trace_matches_benchmark(self):
+        env = amd.environment(self.exe, "trace")
+        self.assertEqual(env["ROCBLAS_LAYER"], "1")
+        self.assertEqual(env["ROCBLAS_LOG_TRACE_PATH"], "trace")
+        self.assertNotIn("ROCBLAS_LOG_PROFILE_PATH", env)
 
     def fake(self, exe, args, stop, *args_extra, **kwargs):
         output = Path(args[args.index("--output_dir")+1])
@@ -97,3 +99,44 @@ class OptimizationTests(unittest.TestCase):
         self.assertIsNone(watch.observe(300, (100, 500, 0), debug))
         self.assertIn("No output", watch.observe(355, (100, 500, 0), debug))
         self.assertIn("exceeded", watch.observe(360, (100, 600, 0), debug))
+
+    def test_end_wait_and_activity(self):
+        monitor = Mock(at_end=True, size=0)
+        log, trace = self.root/"log", self.root/"trace"
+        notify = Mock()
+        with patch("engine.time.monotonic", side_effect=[0, 0, 125, 250, 310]):
+            finish = engine.Finalizer(self.root, 1, Mock(), notify)
+            self.assertFalse(finish.poll(monitor, log, trace))
+            self.assertIn("waiting for SRT", notify.call_args.args[0])
+            trace.write_bytes(b"GPU activity")
+            self.assertFalse(finish.poll(monitor, log, trace))
+            self.assertFalse(finish.poll(monitor, log, trace))
+            self.assertTrue(finish.poll(monitor, log, trace))
+
+    def test_long_running_inference(self):
+        with patch("engine.time.monotonic", side_effect=[0, 0, 1800]):
+            finish = engine.Finalizer(self.root, 1, Mock(), Mock())
+            for _ in range(2):
+                self.assertFalse(finish.poll(Mock(at_end=False,size=0), self.root/"log", self.root/"trace"))
+
+    def test_recovery_does_not_publish(self):
+        def interrupted(exe, args, *rest, **kwargs):
+            temp = Path(args[args.index("--output_dir")+1])
+            (temp/"test.srt").write_text(SRT, encoding="utf-8")
+            raise engine.Stalled()
+        with patch("engine.invoke", interrupted), self.assertRaises(engine.Stalled):
+            engine.generate(self.video, self.exe, "amd", Mock(), lambda:False, Mock())
+        self.assertFalse(self.video.with_suffix(".ja.srt").exists())
+        recovered = list(self.root.glob("*.recovered.srt"))
+        self.assertEqual(len(recovered), 1)
+        self.assertEqual(recovered[0].read_text(encoding="utf-8"), SRT)
+
+    def test_live_status(self):
+        def fake(exe, args, stop, report):
+            report("Downloading model files")
+            report("Transcribing Japanese · 100%")
+            self.fake(exe, args, stop)
+        status = Mock()
+        with patch("engine.invoke", fake):
+            engine.queue([self.video], self.exe, "cpu", "Balanced", ("ja",), status, Mock(), lambda:False, Mock())
+        status.assert_any_call(0, "Transcribing Japanese · 100%")

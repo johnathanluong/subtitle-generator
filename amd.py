@@ -133,13 +133,12 @@ def prepare(exe, report, stop, fetch=download):
     return DEST / exe.name
 
 
-def environment(exe, trace, detailed=False):
+def environment(exe, trace):
     libs = exe.parent / "_xxl_data/ctranslate2"
     return {"PATH": str(libs) + os.pathsep + os.environ.get("PATH", ""),
             "ROCBLAS_TENSILE_LIBPATH": str(libs / "rocblas/library"),
             "HIPBLASLT_TENSILE_LIBPATH": str(libs / "hipblaslt/library"),
-            "ROCBLAS_LAYER": "1" if detailed else "4",
-            ("ROCBLAS_LOG_TRACE_PATH" if detailed else "ROCBLAS_LOG_PROFILE_PATH"): str(trace),
+            "ROCBLAS_LAYER": "1", "ROCBLAS_LOG_TRACE_PATH": str(trace),
             "CT2_VERBOSE": "1"}
 
 
