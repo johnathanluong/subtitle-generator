@@ -20,7 +20,7 @@ class TestBatch(unittest.TestCase):
     def run_job(self, stop=lambda: False):
         return engine.generate(self.video, Path("xxl"), "cpu", lambda msg: None, stop)
 
-    def fake(self, exe, args, stop):
+    def fake(self, exe, args, stop, report=None):
         self.assertEqual(args[0], self.video)
         self.assertIn("large-v3", args)
         directory = Path(args[args.index("--output_dir") + 1])
@@ -95,3 +95,23 @@ class TestGPU(unittest.TestCase):
                     patch("subprocess.CREATE_NO_WINDOW", 0, create=True):
                 amd.test_clip(video, Path("xxl"), print, lambda: False, None)
                 self.assertNotEqual(generate.call_args.args[0].parent, video.parent)
+
+
+class TestProgress(unittest.TestCase):
+    def test_stream(self):
+        from progress import Monitor
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            events = []
+            monitor = Monitor(Path(tmp), "translate", events.append)
+            monitor.poll(io.BytesIO(b"model.bin: 31%|###|\r"))
+            self.assertEqual(events[-1], "Downloading model files · 31%")
+            monitor.poll(io.BytesIO(b"private video name\r 5"))
+            monitor.poll(io.BytesIO(b"6%|###|"))
+            self.assertEqual(events[-1], "Translating to English · 56%")
+            self.assertNotIn("private", str(events))
+
+    def test_download(self):
+        from progress import download_status
+        self.assertTrue(download_status("XXL", 25, "100").endswith("25%"))
+        self.assertNotIn("%", download_status("XXL", 25, None))

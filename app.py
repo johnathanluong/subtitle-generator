@@ -1,10 +1,12 @@
 import os
+import re
+import time
 from pathlib import Path
 import sys
 
-from PySide6.QtCore import QThread, Signal, Qt
+from PySide6.QtCore import QThread, Signal, Qt, QTimer
 from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QHBoxLayout,
-                               QLabel, QListWidget, QMessageBox, QPushButton,
+                               QLabel, QProgressBar, QListWidget, QMessageBox, QPushButton,
                                QVBoxLayout, QWidget)
 import engine
 import amd
@@ -36,11 +38,13 @@ class Batch(QThread):
                 stage = "HIP device check"
                 note(stage)
                 diagnostics.probe(exe, debug)
-            note("Large-v3 downloads on first use · Subsequent runs use local files")
+
             for i, video in enumerate(self.files):
                 engine.check(stop)
                 def progress(msg):
-                    debug.add(f"Job {i+1}: {msg}")
+                    if "MB" not in msg and "%" not in msg:
+                        debug.add(f"Job {i+1}: {msg}")
+                    note(f"Video {i+1}/{1 if self.testing else len(self.files)} · {msg}")
                     self.status.emit(i, msg)
                 stage = "GPU test" if self.testing else "Generation"
                 try:
@@ -107,6 +111,14 @@ class Window(QWidget):
         self.note.setWordWrap(True)
         self.note.setTextFormat(Qt.PlainText)
         layout.addWidget(self.note)
+        self.bar = QProgressBar()
+        self.bar.hide()
+        layout.addWidget(self.bar)
+        self.elapsed = QLabel()
+        self.elapsed.hide()
+        layout.addWidget(self.elapsed)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.tick)
         controls = QHBoxLayout()
         self.mode = QComboBox()
         self.mode.addItem("Choose processing device", None)
@@ -155,9 +167,25 @@ class Window(QWidget):
         self.files.clear()
         self.queue.clear()
 
+    def tick(self):
+        now = time.monotonic()
+        elapsed = int(now - self.started)
+        quiet = int(now - self.changed)
+        label = f"Elapsed {elapsed//60:02}:{elapsed%60:02} · Last progress update {quiet}s ago"
+        if quiet >= 90:
+            label += " · No recent update. Check Task Manager."
+        self.elapsed.setText(label)
+        self.last_report = self.note.text() + "\n" + label
+
     def update_status(self, i, msg):
         if i < 0:
+            if self.note.text() != msg:
+                self.changed = time.monotonic()
             self.note.setText(msg)
+            match = re.search(r"(\d+)%$", msg)
+            self.bar.setRange(0, 100 if match else 0)
+            if match:
+                self.bar.setValue(int(match[1]))
         else:
             item = self.queue.item(i)
             item.setText(self.files[i].name + "    ·    " + msg.splitlines()[0][:80] if msg else "Failed")
@@ -165,6 +193,9 @@ class Window(QWidget):
             self.queue.scrollToItem(item)
 
     def show_result(self, summary, report):
+        self.timer.stop()
+        self.bar.hide()
+        self.elapsed.setText(f"Total time {int(time.monotonic()-self.started)}s")
         self.last_report = report
         self.details.setEnabled(True)
         self.note.setText(summary)
@@ -205,7 +236,14 @@ class Window(QWidget):
                     "30 seconds of the first video and discards test subtitles.") != QMessageBox.Yes:
                 return
         self.worker.testing = testing
-        self.details.setEnabled(False)
+        self.details.setEnabled(True)
+        self.started = self.changed = time.monotonic()
+        self.note.setText("Checking runtime and device")
+        self.bar.setRange(0, 0)
+        self.bar.show()
+        self.elapsed.show()
+        self.tick()
+        self.timer.start(1000)
         for widget in (self.test, self.mode, self.clear, self.add):
             widget.setEnabled(False)
         self.start.setText("Stop queue")
@@ -236,7 +274,10 @@ if __name__ == "__main__":
     if "--smoke" in sys.argv:
         app.processEvents()
         window.enqueue([engine.ROOT / "README.md"])
-        if window.queue.count() != 1:
+        window.started = window.changed = time.monotonic()
+        window.update_status(-1, "Transcribing Japanese · 42%")
+        window.tick()
+        if window.queue.count() != 1 or window.bar.value() != 42:
             sys.exit(1)
         (engine.ROOT / "smoke.ok").touch()
     else:

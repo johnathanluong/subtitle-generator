@@ -7,6 +7,8 @@ import sys
 import tempfile
 import urllib.request
 
+from progress import Monitor, download_status
+
 ROOT = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 RUNTIME = ROOT / "runtime"
 URL = ("https://github.com/Purfview/whisper-standalone-win/releases/download/"
@@ -32,7 +34,7 @@ def install(report, stop):
                 check(stop)
                 digest.update(chunk)
                 out.write(chunk)
-                report(f"Downloading XXL · {out.tell() // 1048576} MB")
+                report(download_status("Downloading XXL", out.tell(), response.headers.get("Content-Length")))
         if digest.hexdigest() != expected:
             raise ValueError("XXL download failed verification")
         report("Extracting Faster Whisper XXL")
@@ -62,7 +64,7 @@ def publish(source, target):
         staged.unlink(missing_ok=True)
 
 
-def invoke(exe, args, stop, diagnostic=None):
+def invoke(exe, args, stop, diagnostic=None, report=None):
     extra = {}
     if diagnostic:
         import amd
@@ -70,12 +72,17 @@ def invoke(exe, args, stop, diagnostic=None):
         trace = Path(args[args.index("--output_dir") + 1]) / "rocblas.log"
         extra = amd.environment(exe, trace)
         diagnostic.add("Request: HIP (cuda API), float16, " + args[args.index("--task") + 1])
-    with tempfile.TemporaryFile() as log, subprocess.Popen(
+    output = Path(args[args.index("--output_dir") + 1])
+    monitor = Monitor(exe.parent / "_models", args[args.index("--task") + 1], report) if report else None
+    log_path = output / "xxl.log"
+    with log_path.open("w+b") as log, log_path.open("rb") as reader, subprocess.Popen(
             [exe, *args], cwd=exe.parent, stdin=subprocess.DEVNULL,
             stdout=log, stderr=subprocess.STDOUT,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             env={**os.environ, **extra, "PYINSTALLER_RESET_ENVIRONMENT": "1"}) as proc:
         while proc.poll() is None:
+            if monitor:
+                monitor.poll(reader)
             if stop():
                 if os.name == "nt":
                     subprocess.run(["taskkill.exe", "/PID", str(proc.pid), "/T", "/F"],
@@ -115,14 +122,14 @@ def generate(video, exe, device, report, stop, diagnostic=None):
             args = [video, "--language", "ja", "--model", "large-v3",
                     "--device", device, "--compute_type", "int8" if device == "cpu" else "float16",
                     "--task", task, "--output_format", "srt", "--output_dir", directory,
-                    "--beep_off"]
+                    "--beep_off", "--print_progress"]
             if device == "amd":
                 if diagnostic is None:
                     raise ValueError("Missing AMD diagnostics")
                 args[args.index("--device")+1] = "cuda"
-                invoke(exe, args, stop, diagnostic)
+                invoke(exe, args, stop, diagnostic, report)
             else:
-                invoke(exe, args, stop)
+                invoke(exe, args, stop, report=report)
             check(stop)
             results = list(Path(directory).glob("*.srt"))
             if len(results) != 1:

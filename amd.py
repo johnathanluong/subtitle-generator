@@ -33,7 +33,7 @@ def download(name, path, report, stop):
             engine.check(stop)
             sha.update(data)
             out.write(data)
-            report(f"AMD setup · {name} · {out.tell() // 1048576} MB")
+            report(engine.download_status("AMD setup · " + name, out.tell(), response.headers.get("Content-Length")))
     if sha.hexdigest() != checksum:
         raise ValueError(f"Invalid checksum for {name}")
 
