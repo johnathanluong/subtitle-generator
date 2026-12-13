@@ -2,7 +2,6 @@
 import hashlib
 import http.client
 import json
-import os
 from pathlib import Path
 import re
 import secrets
@@ -10,7 +9,6 @@ import socket
 import subprocess
 import tempfile
 import time
-import urllib.request
 import zipfile
 
 import engine
@@ -29,17 +27,7 @@ def ready():
     return MODEL.is_file() and SERVER.exists() and any(SERVER.rglob("llama-server.exe"))
 
 
-def download(url, path, checksum, report, stop):
-    h = hashlib.sha256()
-    with urllib.request.urlopen(url, timeout=90) as src, path.open("wb") as out:
-        while data := src.read(4*1024*1024):
-            engine.check(stop)
-            h.update(data)
-            out.write(data)
-            report(engine.download_status("Downloading " + path.name, out.tell(),
-                                          src.headers.get("Content-Length")))
-    if h.hexdigest() != checksum:
-        raise ValueError("PLaMo package checksum mismatch")
+download = engine.download
 
 
 def setup(report, stop):
@@ -178,7 +166,9 @@ def run(files, failed, status, note, stop, debug, sample=False):
         note(message)
         for index, _ in pending:
             status(index, message)
+    engine.check(stop)
     setup(stage, stop)
+    engine.check(stop)
     exe = next(SERVER.rglob("llama-server.exe"))
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -221,14 +211,14 @@ def run(files, failed, status, note, stop, debug, sample=False):
                     try:
                         request("/health")
                         break
-                    except OSError:
+                    except (OSError, http.client.HTTPException):
                         time.sleep(.4)
                 verify(log, native, proc, stop, debug, memory)
                 for i,video in pending:
                     try:
                         status(i, "PLaMo translation")
                         source = video.with_suffix(".ja.srt").read_text(encoding="utf-8-sig")
-                        def progress(message):
+                        def progress(message, i=i):
                             status(i, message)
                             note(message)
                         if sample:
@@ -255,3 +245,7 @@ def run(files, failed, status, note, stop, debug, sample=False):
             finally:
                 if proc.poll() is None:
                     proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()

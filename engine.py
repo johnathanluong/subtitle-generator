@@ -1,7 +1,6 @@
 import hashlib
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import tempfile
@@ -25,6 +24,22 @@ def executable():
 def check(stop):
     if stop():
         raise InterruptedError("Stopped")
+
+
+def download(url, path, checksum, report, stop):
+    check(stop)
+    report("Downloading " + path.name)
+    h = hashlib.sha256()
+    with urllib.request.urlopen(url, timeout=90) as src, path.open("wb") as out:
+        while data := src.read(4*1024*1024):
+            check(stop)
+            h.update(data)
+            out.write(data)
+            report(download_status("Downloading " + path.name, out.tell(),
+                                   src.headers.get("Content-Length")))
+    check(stop)
+    if h.hexdigest() != checksum:
+        raise ValueError(f"Checksum mismatch for {path.name}")
 
 
 def install(report, stop):
@@ -347,7 +362,7 @@ def queue(files, exe, device, preset, languages, status, note, stop, debug):
             group = [(i, v) for i, v in group if not v.with_suffix(f".{lang}.srt").exists()]
             if not group:
                 continue
-            def process(items):
+            def process(items, lang=lang):
                 active = 0
                 def progress(msg):
                     nonlocal active

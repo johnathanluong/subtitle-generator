@@ -25,7 +25,7 @@ class GPUMemory:
         $ErrorActionPreference='Stop'
         while ($true) {
           $children=Get-CimInstance Win32_Process -Filter "ParentProcessId=APP_PID" |
-            Where-Object { $_.Name -in 'faster-whisper-xxl.exe','llama-server.exe' }
+            Where-Object { $_.Name -in 'faster-whisper-xxl.exe','llama-server.exe','speech.exe' }
           $a=Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUProcessMemory |
             Where-Object { $_.Name -match '^pid_(\d+)_' -and [int]$Matches[1] -in $children.ProcessId }
           $bytes=0
@@ -51,7 +51,10 @@ class GPUMemory:
     def peak(self):
         if not self.proc:
             return "N/A"
-        values = [int(line) for line in self.path.read_bytes().splitlines() if line.isdigit()]
+        try:
+            values = [int(line) for line in self.path.read_bytes().splitlines() if line.isdigit()]
+        except OSError:
+            return "N/A"
         return f"{max(values)/2**20:.0f} MiB" if values and max(values) else "N/A"
 
 
@@ -118,7 +121,7 @@ def run(video, exe, device, languages, report, stop, debug, offset=0, length=30,
                         target.unlink(missing_ok=True)
                         debug.add(f"Benchmark {n}/3 · {preset} · {lang}")
                         start = time.monotonic()
-                        engine.generate(wav, exe, device, lambda msg: report(prefix + msg),
+                        engine.generate(wav, exe, device, lambda msg, prefix=prefix: report(prefix + msg),
                                         stop, debug, preset, (lang,), detailed=True, benchmark=True)
                         timings.append(time.monotonic()-start)
                         texts[lang] = target.read_text(encoding="utf-8")

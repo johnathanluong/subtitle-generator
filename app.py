@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 
 from PySide6.QtCore import QThread, Signal, Qt, QTimer
-from PySide6.QtWidgets import (QDialogButtonBox, QSpinBox, QFormLayout, QCheckBox, QDialog, QPlainTextEdit, QTabWidget, QApplication, QComboBox, QFileDialog, QHBoxLayout,
+from PySide6.QtWidgets import (QDialogButtonBox, QLineEdit, QSpinBox, QFormLayout, QCheckBox, QDialog, QPlainTextEdit, QTabWidget, QApplication, QComboBox, QFileDialog, QHBoxLayout,
                                QLabel, QProgressBar, QListWidget, QMessageBox, QPushButton,
                                QVBoxLayout, QWidget)
 import engine
@@ -15,6 +15,9 @@ import benchmark
 import plamo
 import subtitles
 import segments
+import pipeline
+import model_benchmark
+import speech_runtime
 
 
 class Batch(QThread):
@@ -27,33 +30,49 @@ class Batch(QThread):
         stop = self.isInterruptionRequested
         def note(msg):
             self.status.emit(-1, msg)
-        debug = diagnostics.Report(self.device, self.snapshot.emit)
+        debug = diagnostics.Report("speech.cpp Vulkan" if self.model else self.device, self.snapshot.emit)
         self.comparison = None
         stage = "XXL setup"
         try:
-            need_xxl = self.testing or self.benchmark or self.need_xxl
-            exe = engine.executable() if need_xxl else None
-            if not need_xxl:
-                debug.add("Skipping Whisper and HIP setup · no audio work pending")
-            elif not exe:
-                engine.install(note, stop)
+            def prepare_whisper():
+                nonlocal stage
+                stage = "XXL setup"
                 exe = engine.executable()
-            if need_xxl and self.device == "amd":
-                debug.add(amd.VERSION)
-                stage = "AMD runtime preparation"
-                def setup_note(msg):
-                    if " MB" not in msg:
-                        debug.add(msg)
-                    note(msg)
-                exe = amd.prepare(exe, setup_note, stop)
-                debug.add("Isolated runtime ready")
-                stage = "HIP device check"
-                note(stage)
-                diagnostics.probe(exe, debug)
+                if not exe:
+                    engine.install(note, stop)
+                    exe = engine.executable()
+                if self.device == "amd":
+                    debug.add(amd.VERSION)
+                    stage = "AMD runtime preparation"
+                    def setup_note(msg):
+                        if " MB" not in msg:
+                            debug.add(msg)
+                        note(msg)
+                    exe = amd.prepare(exe, setup_note, stop)
+                    stage = "HIP device check"
+                    note(stage)
+                    diagnostics.probe(exe, debug)
+                return exe, self.device
 
-            debug.add(f"Preset {self.preset} · output {self.mode}")
+            exe = prepare_whisper()[0] if self.need_xxl and not self.model else None
+            label = self.model.label if self.model else f"XXL Large-v3 · {self.preset}"
+            debug.add(f"{self.profile.code} · {label} · output {self.mode}")
             languages = ("en",) if self.mode == "en" else ("ja", "en")
-            if self.benchmark:
+            if self.model and self.benchmark:
+                stage = "Model benchmark"
+                self.comparison = model_benchmark.run(
+                    self.files[0], self.profile, note, stop, debug, **self.options,
+                    whisper=prepare_whisper if self.need_xxl else None)
+                count = len(self.comparison[1])
+                total = len(self.profile.models) + int(self.need_xxl)
+                summary = f"Benchmark · {count}/{total} models completed"
+            elif self.model:
+                stage = "Speech generation"
+                failed = pipeline.generate(self.files, self.profile, self.model,
+                                           self.profile.translations.get(self.mode),
+                                           self.status.emit, note, stop, debug)
+                summary = f"Queue finished · {len(failed)} failed · See diagnostics"
+            elif self.benchmark:
                 stage = "Benchmark"
                 self.comparison = benchmark.run(self.files[0], exe, self.device, languages, note, stop, debug, **self.options)
                 summary = f"Benchmark · {len(set(self.comparison[1]) & set(engine.PRESETS))}/3 presets completed"
@@ -104,17 +123,23 @@ class Window(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 24, 24, 24)
         layout.setSpacing(14)
-        layout.addWidget(QLabel("<h2>Japanese → English</h2>Faster Whisper XXL · Large-v3"))
+        models = QHBoxLayout()
+        self.source = QComboBox()
+        for code, profile in pipeline.PROFILES.items():
+            self.source.addItem(profile.name, code)
+        self.recognizer = QComboBox()
+        models.addWidget(QLabel("Spoken language"))
+        models.addWidget(self.source)
+        models.addWidget(QLabel("Transcription"))
+        models.addWidget(self.recognizer, 1)
+        layout.addLayout(models)
         settings = QHBoxLayout()
         self.preset = QComboBox()
         self.preset.addItems(list(engine.PRESETS))
         self.preset.setCurrentText("Balanced")
         self.output = QComboBox()
-        self.output.addItem("Japanese + English", "both")
-        self.output.addItem("English only", "en")
-        self.output.addItem("Japanese + English · PLaMo (Vulkan)", "plamo")
-        self.output.setCurrentIndex(self.output.findData("plamo"))
-        settings.addWidget(QLabel("Preset"))
+        self.preset_label = QLabel("Preset")
+        settings.addWidget(self.preset_label)
         settings.addWidget(self.preset)
         settings.addWidget(QLabel("Output"))
         settings.addWidget(self.output)
@@ -173,7 +198,37 @@ class Window(QWidget):
         self.start.clicked.connect(self.toggle)
         controls.addWidget(self.start)
         layout.addLayout(controls)
+        self.source.currentIndexChanged.connect(self.populate_models)
+        self.recognizer.currentIndexChanged.connect(self.configure)
+        self.populate_models()
         self.setStyleSheet("QWidget{font: 11pt 'Segoe UI'} QListWidget::item{padding:10px}")
+
+    def populate_models(self):
+        self.profile = pipeline.PROFILES[self.source.currentData()]
+        self.recognizer.blockSignals(True)
+        self.recognizer.clear()
+        for model in self.profile.models:
+            self.recognizer.addItem(model.label + " · Vulkan", model)
+        if self.profile.whisper:
+            self.recognizer.addItem("Whisper Large-v3 · fallback", None)
+        self.recognizer.blockSignals(False)
+        self.configure()
+
+    def configure(self):
+        whisper = self.recognizer.currentData() is None
+        for widget in (self.mode, self.test, self.preset_label, self.preset, self.segmented):
+            widget.setVisible(whisper)
+        self.bench.setText("Benchmark presets" if whisper else "Benchmark models")
+        previous = self.output.currentData()
+        self.output.clear()
+        for key, target in self.profile.translations.items():
+            self.output.addItem(self.profile.name + " + " + target.name, key)
+        if whisper:
+            self.output.addItem("Japanese + English · Whisper", "both")
+            self.output.addItem("English only · Whisper", "en")
+        else:
+            self.output.addItem(self.profile.name + " only", "source")
+        self.output.setCurrentIndex(max(0, self.output.findData(previous)))
 
     def choose(self):
         names, _ = QFileDialog.getOpenFileNames(self, "Add videos", "",
@@ -228,6 +283,7 @@ class Window(QWidget):
         else:
             item = self.queue.item(i)
             item.setText(self.files[i].name + "    ·    " + msg.splitlines()[0][:80] if msg else "Failed")
+            item.setData(Qt.UserRole, msg)
             item.setToolTip(str(self.files[i]) + "\n" + msg)
             self.queue.scrollToItem(item)
 
@@ -238,10 +294,11 @@ class Window(QWidget):
         self.last_report = report
         self.details.setEnabled(True)
         self.note.setText(summary)
-        if "failed ·" in summary and not self.worker.benchmark and not self.worker.testing:
+        if (summary == "Stopped" or " failed · " in summary) and not self.worker.benchmark and not self.worker.testing:
             for i in range(self.queue.count()):
-                if "PLaMo" in self.queue.item(i).text():
-                    self.update_status(i, "PLaMo failed · See diagnostics")
+                state = self.queue.item(i).data(Qt.UserRole) or ""
+                if not state.startswith(("Saved", "Skipped", "Reusing", "Using existing", "Failed", "Check ", "Output conflict", "Recognition failed", "Translation failed")):
+                    self.update_status(i, summary)
         if self.worker.comparison:
             self.compare()
         elif self.worker.testing or self.worker.benchmark:
@@ -261,6 +318,17 @@ class Window(QWidget):
             view.setPlainText(text)
             tabs.addTab(view, label)
         add("Results", summary)
+        if self.worker.model and samples:
+            for title in next(iter(samples.values())):
+                panel = QWidget()
+                columns = QHBoxLayout(panel)
+                for name, results in samples.items():
+                    view = QPlainTextEdit()
+                    view.setReadOnly(True)
+                    view.setPlainText(name + "\n\n" + results[title])
+                    columns.addWidget(view)
+                tabs.addTab(panel, title.split(" – ")[0])
+            samples = {}
         for preset, data in samples.items():
             add(preset, "\n\n".join(lang.upper()+"\n"+text for lang, text in data.items()))
         copy = QPushButton("Copy report without subtitles")
@@ -288,15 +356,24 @@ class Window(QWidget):
             return
         if testing:
             self.mode.setCurrentIndex(self.mode.findData("amd"))
-        need_xxl = testing or benchmarking
+        if not self.files:
+            self.note.setText("Add a video first.")
+            return
+        model = self.recognizer.currentData()
+        target = self.profile.translations.get(self.output.currentData())
+        need_xxl = not model and (testing or benchmarking)
         need_plamo = False
-        if not need_xxl:
+        downloads = []
+        if model:
+            jobs = pipeline.plan(self.files, self.profile, target)
+            if benchmarking:
+                downloads = self.profile.models
+            elif jobs.pending:
+                downloads = [model]
+            need_plamo = not benchmarking and bool(jobs.translate)
+        elif not need_xxl:
             planner = segments.prepare if self.segmented.isChecked() else subtitles.plan
             _, need_xxl, need_plamo = planner(self.files, self.output.currentData())
-        self.worker.need_xxl = need_xxl
-        if not self.files or (need_xxl and not self.mode.currentData()):
-            self.note.setText("Add a video with speech at the start, then test AMD or choose a device.")
-            return
         if benchmarking:
             dialog = QDialog(self)
             dialog.setWindowTitle("Benchmark first video · temporary subtitles")
@@ -308,29 +385,57 @@ class Window(QWidget):
             length.setRange(10, 90)
             length.setValue(30)
             length.setSuffix(" s")
-            warm = QCheckBox("Run one untimed warm-up")
-            include = QCheckBox("Also test PLaMo on one Japanese transcript")
-            include.setChecked(self.output.currentData() == "plamo")
-            include.setEnabled(self.output.currentData() != "en")
-            form.addRow(QLabel("Choose a section with clear speech. All three presets use the same audio."))
-            form.addRow("Start time", offset)
-            form.addRow("Length", length)
-            form.addRow(warm)
-            form.addRow(include)
+            if model:
+                length.setMinimum(1)
+                form.addRow(QLabel("Compare up to three clips from the first video. No subtitles are saved."))
+                form.addRow("First clip starts at", offset)
+                form.addRow("Length per clip", length)
+                reference = QLineEdit()
+                reference.setMaxLength(1500)
+                reference.setPlaceholderText("Optional · exact transcript of the entire first clip")
+                form.addRow("Reference for CER", reference)
+                baseline = QCheckBox("Include Whisper Balanced · " + self.mode.currentText())
+                baseline.setEnabled(self.profile.whisper)
+                form.addRow(baseline)
+            else:
+                warm = QCheckBox("Run one untimed warm-up")
+                include = QCheckBox("Also test PLaMo on one Japanese transcript")
+                include.setChecked(self.output.currentData() == "plamo")
+                include.setEnabled(self.output.currentData() != "en")
+                form.addRow(QLabel("All three Whisper presets use the same audio."))
+                form.addRow("Start time", offset)
+                form.addRow("Length", length)
+                form.addRow(warm)
+                form.addRow(include)
             buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
             buttons.accepted.connect(dialog.accept)
             buttons.rejected.connect(dialog.reject)
             form.addRow(buttons)
             if not dialog.exec():
                 return
-            need_plamo = include.isChecked()
-            self.worker.options = dict(offset=offset.value(), length=length.value(),
-                                       warm=warm.isChecked(), include_plamo=need_plamo)
-        if need_plamo and not plamo.ready():
-            if QMessageBox.question(self, "Optional PLaMo 3 Translate 8B",
-                    'Download 5.32 GB of model and Vulkan runtime files? Review the '
-                    '<a href="https://huggingface.co/pfnet/plamo-3-translate-8b-GGUF">PLaMo Community License</a> '
-                    'before proceeding. Existing Japanese SRTs for the selected mode will be reused.') != QMessageBox.Yes:
+            self.worker.options = dict(offset=offset.value(), length=length.value())
+            if model:
+                self.worker.options.update(reference=reference.text())
+                need_xxl = baseline.isChecked()
+            else:
+                need_plamo = include.isChecked()
+                target = pipeline.PLAMO
+                self.worker.options.update(warm=warm.isChecked(), include_plamo=need_plamo)
+        if need_xxl and not self.mode.currentData():
+            self.note.setText("Choose a Whisper processing device.")
+            return
+        self.worker.need_xxl = need_xxl
+        self.worker.profile = self.profile
+        self.worker.model = model
+        if downloads and speech_runtime.missing(downloads):
+            names = ", ".join(m.label for m in downloads)
+            if QMessageBox.question(self, "Speech recognition",
+                    f"Download missing speech.cpp Vulkan, Silero VAD, FFmpeg and {names} files? "
+                    "Each recognition model is about 660 MB. Files stay in the portable folder. "
+                    "Existing subtitles are reused during generation.") != QMessageBox.Yes:
+                return
+        if need_plamo and not target.ready():
+            if QMessageBox.question(self, target.name, target.prompt) != QMessageBox.Yes:
                 return
         if need_xxl and not engine.executable() and QMessageBox.question(
                 self, "First run", "Download and run Faster Whisper XXL from Purfview on GitHub "
@@ -342,6 +447,9 @@ class Window(QWidget):
                     "Allow 10 GB extra free space. No driver changes. The GPU test uses the first "
                     "30 seconds of the first video and discards test subtitles.") != QMessageBox.Yes:
                 return
+        if not testing and not benchmarking:
+            for i in range(len(self.files)):
+                self.update_status(i, "Queued")
         self.worker.segmented = self.segmented.isChecked()
         self.worker.testing = testing
         self.worker.benchmark = benchmarking
@@ -351,12 +459,13 @@ class Window(QWidget):
         self.snapshot = ""
         self.started = self.changed = time.monotonic()
         self.note.setText("Checking runtime and device")
+        self.bar.setValue(0)
         self.bar.setRange(0, 0)
         self.bar.show()
         self.elapsed.show()
         self.tick()
         self.timer.start(1000)
-        for widget in (self.segmented, self.preset, self.output, self.bench, self.test, self.mode, self.clear, self.add):
+        for widget in (self.source, self.recognizer, self.segmented, self.preset, self.output, self.bench, self.test, self.mode, self.clear, self.add):
             widget.setEnabled(False)
         self.start.setText("Stop queue")
         self.worker.files = self.files.copy()
@@ -364,7 +473,7 @@ class Window(QWidget):
         self.worker.start()
 
     def finished(self):
-        for widget in (self.segmented, self.preset, self.output, self.bench, self.test, self.mode, self.clear, self.add, self.start):
+        for widget in (self.source, self.recognizer, self.segmented, self.preset, self.output, self.bench, self.test, self.mode, self.clear, self.add, self.start):
             widget.setEnabled(True)
         self.start.setText("Generate subtitles")
 
@@ -402,6 +511,9 @@ if __name__ == "__main__":
         window.tick()
         if window.output.currentData() != "plamo" or window.mode.currentData() != "amd":
             sys.exit(1)
+        if window.recognizer.currentData() != speech_runtime.HAAS or window.output.count() != 2:
+            sys.exit(1)
+        window.recognizer.setCurrentIndex(2)
         if window.preset.currentText() != "Balanced" or window.output.count() != 3:
             sys.exit(1)
         if window.queue.count() != 1 or window.bar.value() != 42:

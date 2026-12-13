@@ -129,7 +129,7 @@ def stitch(parts):
             # Move the handoff away from a cue if either side has a nearby boundary.
             points = {clip.left, low, high}
             points.update(t for a,b,_ in prior+reach for t in (a,b) if low <= t <= high)
-            def cost(t):
+            def cost(t, prior=prior, reach=reach, clip=clip):
                 splits = sum(a < t < b for a,b,_ in prior+reach)
                 return (splits, abs(t-clip.left), t)
             seam = min(points, key=cost)
@@ -218,7 +218,7 @@ def transcribe(video, dest, exe, device, preset, languages, report, stop, debug)
                     pending = [r for r in group if not r[1].exists()]
                     if not pending:
                         continue
-                    def progress(msg):
+                    def progress(msg, pending=pending, lang=lang):
                         nonlocal active
                         if msg.startswith("Processing input "):
                             active = min(len(pending)-1,int(msg.split()[-1])-1)
@@ -236,7 +236,10 @@ def transcribe(video, dest, exe, device, preset, languages, report, stop, debug)
                 debug.add(f"Published segmented {lang} · {len(parts)} clips · "
                           f"{sum(not rows for _,rows in parts)} without speech")
                 for _,cache,_ in records:
-                    cache.unlink(missing_ok=True)
+                    try:
+                        cache.unlink(missing_ok=True)
+                    except OSError:
+                        debug.add("Could not remove finished segment checkpoint")
 
 
 def store(cache, text):
@@ -271,7 +274,7 @@ def queue(files, exe, device, preset, mode, languages, status, note, stop, debug
         if not needed or (mode == "plamo" and dest.with_suffix(".en.srt").exists()):
             status(i, "Using existing segmented subtitles")
             continue
-        def report(msg):
+        def report(msg, i=i):
             status(i,msg)
             note(f"Video {i+1}/{len(files)} · {msg}")
         try:

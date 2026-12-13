@@ -24,7 +24,7 @@ class Report:
     def __init__(self, mode, notify=None):
         self.notify = notify
         self.start = time.monotonic()
-        self.lines = ["Subtitle Generator · XXL r245.4 · Large-v3", f"Mode: {mode}", *hardware()]
+        self.lines = ["Subtitle Generator", f"Mode: {mode}", *hardware()]
 
     def add(self, message):
         self.lines.append(f"{time.monotonic()-self.start:.1f}s  {message}")

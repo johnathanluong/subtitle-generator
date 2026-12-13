@@ -3,13 +3,29 @@
 Portable Windows x64 preview for Japanese videos. Download **SubtitleGenerator-Windows-x64** from the latest successful [Actions run](https://github.com/johnathanluong/subtitle-generator/actions/workflows/windows.yml). Sign in to GitHub to download artifacts. Extract the whole ZIP to a new writable folder on Windows 11. Keep the executable and its supporting folders together.
 
 1. Launch **SubtitleGenerator.exe**. Add or drop videos.
-2. The startup defaults are **AMD ROCm · experimental**, **Balanced**, and **Japanese + English · PLaMo (Vulkan)**. CPU, NVIDIA CUDA and direct Whisper translation remain available. Run the AMD test below before trying a full queue on Radeon.
-3. Click **Generate subtitles**. On first use, allow about 4.5 GB of downloads and at least 10 GB of free space. The app checks the XXL archive against the digest recorded by the build. XXL manages the Large-v3 download. Keep the runtime folder for future runs.
-4. Look for `movie.ja.srt` and `movie.en.srt` next to the video. Double-click a row to open its folder. Hover over failed rows for details.
+2. Start with **Haas · Vulkan** or choose **Parakeet Dialogue · Vulkan**. Select Japanese only or Japanese + English with **PLaMo**. Whisper Large-v3 is a manual fallback with AMD ROCm, CUDA and CPU options.
+3. Choose **Benchmark models** to compare the recognizers, or **Generate subtitles** to process the queue.
+4. Look for `movie.ja.srt` and `movie.en.srt` beside the video. Double-click a row to open its folder. Hover over failed rows for details.
 
-Start with a short clip. PLaMo uses one Large-v3 Japanese pass and retains its cue times. Selecting Japanese + English without PLaMo runs two independent Whisper passes whose timings can differ. Completed PLaMo cues are checkpointed in the portable plamo folder until publication. Restart with the same Japanese SRT to resume. Checkpoints contain translated text. Existing SRTs are checked for syntax and age, never overwritten. Move malformed or older files aside after review. Videos sharing an output filename in a queue are flagged. A valid SRT may still be unrelated or incomplete, so check externally supplied subtitles. Test offline after initial downloads.
+Existing subtitles are checked for syntax and age and never overwritten. Switching models reuses existing files. For a fresh run move both outputs aside first. With a Japanese file and no English file, PLaMo can translate without installing a recognizer. Check externally supplied subtitles for completeness. Files sharing an output name in the same queue are flagged. Keep the `speech`, `plamo`, `runtime` and `amd-245-493` folders when updating to reuse downloaded components. Translation checkpoints in `plamo` contain text until publication.
 
-## Short segments
+## Speech recognition and model benchmark
+
+The first use downloads [speech.cpp v0.18.0](https://github.com/nyosegawa/speech.cpp/releases/tag/v0.18.0), [Silero VAD](https://github.com/snakers4/silero-vad), and the selected Q8 weights from the upstream catalog ([Haas](https://huggingface.co/third-intelligence/Haas-ja-v1.0) or [Parakeet Dialogue](https://huggingface.co/dena-ai/parakeet-tdt_ctc-0.6b-ja-dialogue), approximately 660 MB each). FFmpeg comes from an existing XXL installation or [imageio-ffmpeg](https://pypi.org/project/imageio-ffmpeg/0.6.0/). These downloads are SHA-256 checked before installation under `speech`. Review upstream licenses. The model comparison downloads both recognizers. PLaMo adds about 5.32 GB on first translation. All audio processing is local.
+
+A worker stays loaded across the queue. FFmpeg decodes mono 16 kHz PCM into temporary storage (about 115 MB per hour). Silero detects speech on CPU with 200 ms padding and a 12 second limit. Each region is recognized independently. Model timestamps are mapped to the video timeline. Diagnostics show the selected Vulkan adapter and worker device. The encoder uses Vulkan and decoding may use CPU. The worker must confirm the requested device. If initialization fails, select Whisper manually. Check the output for lost dialogue, especially around boundaries.
+
+**Benchmark models** uses the first video and up to three non-overlapping windows, starting at your chosen time, then sampling the middle and end when possible. Choose a short length to isolate a line. An optional reference must cover the entire first window. CER is edit distance divided by reference length after NFKC normalization and removal of punctuation and spaces. Lower is better. Coverage measures subtitle overlap with Silero regions. A region with no overlap is flagged as missed. Neither statistic guarantees correct wording. Each sample tab shows video-relative cues side by side. The copied report excludes reference and transcript text.
+
+Timing excludes downloads for speech.cpp, shared extraction and VAD. The worker load time is separate. Real-time speed is sampled audio duration divided by recognition time. Optional Whisper Balanced includes startup per clip and can include a first model download. Select the Whisper device before switching back to a Vulkan model to change the baseline. Windows GPU memory samples include shared memory and can miss short peaks. N/A means no usable sample. No benchmark SRT is published.
+
+The language selector is populated from `pipeline.PROFILES`. Japanese is currently the only configured source. Each profile lists its own timestamp-capable speech.cpp models and text translators, with source and target suffixes. Add an adapter for each supported language pair. PLaMo and legacy XXL paths here are Japanese-to-English only.
+
+## Whisper fallback
+
+Allow about 4.5 GB for XXL and Large-v3 on first use, plus the optional AMD setup below. The app checks the archive against the build digest. XXL manages the model cache. Direct Japanese + English uses two independent passes. PLaMo translates Japanese cue text and preserves its timings.
+
+### Short segments
 
 Check **Short segments** before generating to compare fresh transcription with an earlier result. The app leaves `movie.ja.srt` and `movie.en.srt` alone and writes `movie.segmented.ja.srt` and `movie.segmented.en.srt`. Select the segmented English file explicitly in your player. Existing segmented files are reused. Move them aside to regenerate another take.
 
@@ -17,13 +33,13 @@ FFmpeg decodes 16 kHz mono PCM. The app looks for pauses of at least 350 ms belo
 
 Temporary audio is deleted after processing. Completed groups leave local text checkpoints under `segment-cache` until their merged SRT is saved. Relaunch the same job to reuse matching checkpoints. Benchmark and Test AMD GPU continue to use their own short samples.
 
-## Presets and benchmark
+### Whisper presets and benchmark
 
 Balanced is the default. All presets use Large-v3 with Silero V5 VAD, a 0.45 threshold, 800 ms silence and 300 ms padding. Quality uses beam 5 and sequential decoding. Balanced uses beam 3 and batch size 4. Fast uses beam 1 and batch size 8. Try Quality if speech is missed or memory runs low. The queue groups up to 16 files per task to reuse one loaded model. Individual files retry separately on group failure.
 
-Select a device, then choose **Benchmark**. Set a start time and length (10–90 seconds) for the first video. Choose a section with clear speech and enable the optional untimed warm-up to reduce cold-start bias. GPU memory is sampled for child processes when Windows provides counters. N/A means the counter was unavailable. Text and timestamp changes compare against Quality, not a human reference. You can include a separate PLaMo pass using one transcript. Benchmark subtitles remain temporary. AMD test passes have a 180-second inactivity limit and 360-second total limit per pass.
+Select a device, then choose **Benchmark presets**. Set a start time and length (10–90 seconds) for the first video. Choose a section with clear speech and enable the optional untimed warm-up to reduce cold-start bias. GPU memory is sampled for child processes when Windows provides counters. N/A means the counter was unavailable. Text and timestamp changes compare against Quality, not a human reference. You can include a separate PLaMo pass using one transcript. Benchmark subtitles remain temporary. AMD test passes have a 180-second inactivity limit and 360-second total limit per pass.
 
-**English only** skips Japanese transcription. **PLaMo** transcribes once or reuses an existing Japanese SRT and translates it with surrounding dialogue, retaining cue IDs and timestamps. The optional first use downloads [PLaMo 3 Translate 8B Q4_K_M](https://huggingface.co/pfnet/plamo-3-translate-8b-GGUF) and [llama.cpp b13171](https://github.com/ggml-org/llama.cpp/releases/tag/b13171) to the portable folder. Review the model's community license. Translation requires Vulkan and runs on localhost after XXL exits. When only translation remains, the app skips XXL and HIP. The model uses a local server and requires positive offload evidence. Keep the plamo folder to reuse the download and checkpoints.
+**English only** skips Japanese transcription. **PLaMo** transcribes once or reuses an existing Japanese SRT and translates it with surrounding dialogue, retaining cue IDs and timestamps. The optional first use downloads [PLaMo 3 Translate 8B Q4_K_M](https://huggingface.co/pfnet/plamo-3-translate-8b-GGUF) and [llama.cpp b13171](https://github.com/ggml-org/llama.cpp/releases/tag/b13171) to the portable folder. Review the model's community license. Translation requires Vulkan and runs on localhost after recognition exits. When only translation remains, the app skips XXL and HIP. The model uses a local server and requires positive offload evidence. Keep the plamo folder to reuse the download and checkpoints.
 
 ## Test AMD GPU
 
