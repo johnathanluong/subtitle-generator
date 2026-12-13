@@ -34,7 +34,7 @@ class OptimizationTests(unittest.TestCase):
         self.assertEqual(amd.environment(self.exe, "trace")["ROCBLAS_LAYER"], "4")
         self.assertEqual(amd.environment(self.exe, "trace", True)["ROCBLAS_LAYER"], "1")
 
-    def fake(self, exe, args, stop, report=None):
+    def fake(self, exe, args, stop, *args_extra, **kwargs):
         output = Path(args[args.index("--output_dir")+1])
         for video in args[:args.index("--language")]:
             (output / (video.stem + ".srt")).write_text(SRT, encoding="utf-8")
@@ -83,6 +83,17 @@ class OptimizationTests(unittest.TestCase):
         report, samples = benchmark.run(self.video, self.exe, "cpu", ("ja","en"), Mock(), lambda:False, Mock())
         self.assertEqual(original.read_text(), "keep")
         self.assertEqual(len(samples), 3)
-        self.assertEqual(invoke.call_count, 7)
+        self.assertEqual(invoke.call_count, 6)
+        self.assertTrue(all(call.kwargs["watch"] for call in invoke.call_args_list))
         self.assertIn("0.0% text difference", report)
         self.assertNotIn("こんにちは", report)
+
+    def test_watchdog(self):
+        with patch("engine.time.monotonic", return_value=0):
+            watch = engine.Watchdog(True)
+        debug = Mock()
+        self.assertIsNone(watch.observe(0, (100, 0, 0), debug))
+        self.assertIsNone(watch.observe(175, (100, 500, 0), debug))
+        self.assertIsNone(watch.observe(300, (100, 500, 0), debug))
+        self.assertIn("No output", watch.observe(355, (100, 500, 0), debug))
+        self.assertIn("exceeded", watch.observe(360, (100, 600, 0), debug))

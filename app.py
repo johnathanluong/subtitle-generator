@@ -19,12 +19,13 @@ class Batch(QThread):
     status = Signal(int, str)
 
     result = Signal(str, str)
+    snapshot = Signal(str)
 
     def run(self):
         stop = self.isInterruptionRequested
         def note(msg):
             self.status.emit(-1, msg)
-        debug = diagnostics.Report(self.device)
+        debug = diagnostics.Report(self.device, self.snapshot.emit)
         self.comparison = None
         stage = "XXL setup"
         try:
@@ -85,6 +86,8 @@ class Window(QWidget):
         self.worker.status.connect(self.update_status)
         self.worker.finished.connect(self.finished)
         self.worker.result.connect(self.show_result)
+        self.snapshot = ""
+        self.worker.snapshot.connect(self.update_report)
         self.last_report = ""
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 24, 24, 24)
@@ -181,6 +184,11 @@ class Window(QWidget):
         self.files.clear()
         self.queue.clear()
 
+    def update_report(self, text):
+        self.snapshot = text
+        if self.timer.isActive():
+            self.tick()
+
     def tick(self):
         now = time.monotonic()
         elapsed = int(now - self.started)
@@ -189,7 +197,7 @@ class Window(QWidget):
         if quiet >= 90:
             label += " · No recent update. Check Task Manager."
         self.elapsed.setText(label)
-        self.last_report = self.note.text() + "\n" + label
+        self.last_report = self.snapshot + "\n" + self.note.text() + "\n" + label
 
     def update_status(self, i, msg):
         if i < 0:
@@ -243,7 +251,7 @@ class Window(QWidget):
         box = QMessageBox(self)
         box.setWindowTitle("Diagnostics · local only")
         box.setTextFormat(Qt.PlainText)
-        box.setText(self.last_report[:3500])
+        box.setText(self.last_report[-1800:])
         box.setTextInteractionFlags(Qt.TextSelectableByMouse)
         copy = box.addButton("Copy report", QMessageBox.ActionRole)
         box.addButton(QMessageBox.Close)
@@ -265,7 +273,7 @@ class Window(QWidget):
         if benchmarking:
             passes = "English only" if self.output.currentData() == "en" else "Japanese and English"
             if QMessageBox.question(self, "Compare all three Whisper presets",
-                    f"Run {passes} on the first 90 seconds of the first video? "
+                    f"Run {passes} on the first 30 seconds of the first video? "
                     "Choose a clip with clear speech. This may take several minutes. "
                     "The benchmark uses direct Whisper translation and leaves existing files untouched.") != QMessageBox.Yes:
                 return
@@ -290,6 +298,7 @@ class Window(QWidget):
         self.worker.preset = self.preset.currentText()
         self.worker.mode = self.output.currentData()
         self.details.setEnabled(True)
+        self.snapshot = ""
         self.started = self.changed = time.monotonic()
         self.note.setText("Checking runtime and device")
         self.bar.setRange(0, 0)

@@ -5,6 +5,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 
 from progress import Monitor, download_status
@@ -64,7 +65,50 @@ def publish(source, target):
         staged.unlink(missing_ok=True)
 
 
-def invoke(exe, args, stop, diagnostic=None, report=None, detailed=False):
+class Stalled(RuntimeError):
+    pass
+
+
+class Watchdog:
+    def __init__(self, amd):
+        self.start = self.changed = self.sampled = time.monotonic()
+        self.last = None
+        self.idle, self.limit = (180, 360) if amd else (420, 1200)
+
+    def observe(self, now, counters, debug):
+        if self.last != counters:
+            self.changed = now
+            self.last = counters
+        if now - self.sampled >= 30:
+            self.sampled = now
+            debug.add(f"XXL log {counters[0]} B · GPU trace {counters[1]} B · "
+                      f"unchanged {int(now-self.changed)}s")
+        if now - self.start >= self.limit:
+            return f"Pass exceeded {self.limit}s"
+        if now - self.changed >= self.idle:
+            return f"No output or trace growth for {self.idle}s"
+
+
+def terminate(proc):
+    if os.name == "nt":
+        try:
+            subprocess.run(["taskkill.exe", "/PID", str(proc.pid), "/T", "/F"],
+                           timeout=8, creationflags=subprocess.CREATE_NO_WINDOW)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if proc.poll() is None:
+        proc.kill()
+    proc.wait(timeout=10)
+
+
+def size(path):
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
+def invoke(exe, args, stop, diagnostic=None, report=None, detailed=False, watch=None):
     extra = {}
     if diagnostic:
         import amd
@@ -80,16 +124,23 @@ def invoke(exe, args, stop, diagnostic=None, report=None, detailed=False):
             stdout=log, stderr=subprocess.STDOUT,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             env={**os.environ, **extra, "PYINSTALLER_RESET_ENVIRONMENT": "1"}) as proc:
+        stalled = None
+        if watch is not None:
+            watchdog = Watchdog(bool(diagnostic))
+            watch.add(f"XXL PID {proc.pid} · " + ("HIP detailed trace" if diagnostic else "standard"))
         while proc.poll() is None:
             if monitor:
                 monitor.poll(reader)
             if stop():
-                if os.name == "nt":
-                    subprocess.run(["taskkill.exe", "/PID", str(proc.pid), "/T", "/F"],
-                                   creationflags=subprocess.CREATE_NO_WINDOW)
-                if proc.poll() is None:
-                    proc.kill()
+                terminate(proc)
                 raise InterruptedError("Stopped")
+            if watch is not None:
+                counters = (size(log_path), size(trace) if diagnostic else 0, monitor.size if monitor else 0)
+                stalled = watchdog.observe(time.monotonic(), counters, watch)
+                if stalled:
+                    watch.add(stalled)
+                    terminate(proc)
+                    break
             try:
                 proc.wait(timeout=0.3)
             except subprocess.TimeoutExpired:
@@ -100,10 +151,14 @@ def invoke(exe, args, stop, diagnostic=None, report=None, detailed=False):
                            f"rocBLAS GEMM {'calls' if detailed else 'profiles'}={calls}, CPU fallback marker={fallback}")
             if tokens:
                 diagnostic.add("Runtime markers: " + ", ".join(tokens))
+            if stalled:
+                raise Stalled(stalled)
             if proc.returncode:
                 raise RuntimeError("AMD failed · see diagnostics")
             if fallback or not calls:
                 raise RuntimeError("AMD unverified · no output saved")
+        if stalled:
+            raise Stalled(stalled)
         if proc.returncode:
             log.seek(max(0, log.tell() - 500))
             raise RuntimeError(f"XXL exited with {proc.returncode}. " +
@@ -125,7 +180,7 @@ def options(preset):
     return flags
 
 
-def run_group(videos, exe, device, report, stop, diagnostic, preset, lang, detailed=False):
+def run_group(videos, exe, device, report, stop, diagnostic, preset, lang, detailed=False, benchmark=False):
     check(stop)
     if device == "amd" and diagnostic is None:
         raise ValueError("Missing AMD diagnostics")
@@ -136,7 +191,10 @@ def run_group(videos, exe, device, report, stop, diagnostic, preset, lang, detai
                 "--compute_type", "int8" if device == "cpu" else "float16",
                 "--task", TASKS[lang], "--output_format", "srt", "--output_dir", directory,
                 "--beep_off", "--print_progress", *options(preset)]
-        if device == "amd":
+        if benchmark:
+            invoke(exe, args, stop, diagnostic if device == "amd" else None, report,
+                   detailed=detailed, watch=diagnostic)
+        elif device == "amd":
             invoke(exe, args, stop, diagnostic, report, detailed=detailed)
         else:
             invoke(exe, args, stop, report=report)
@@ -154,13 +212,13 @@ def run_group(videos, exe, device, report, stop, diagnostic, preset, lang, detai
 
 
 def generate(video, exe, device, report, stop, diagnostic=None, preset="Balanced",
-             languages=("ja", "en"), detailed=False):
+             languages=("ja", "en"), detailed=False, benchmark=False):
     saved = []
     for lang in languages:
         check(stop)
         if video.with_suffix(f".{lang}.srt").exists():
             continue
-        run_group([video], exe, device, report, stop, diagnostic, preset, lang, detailed)
+        run_group([video], exe, device, report, stop, diagnostic, preset, lang, detailed, benchmark)
         saved.append(lang)
     if not saved:
         return "Skipped · files exist"

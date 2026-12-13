@@ -21,12 +21,16 @@ def hardware():
 
 
 class Report:
-    def __init__(self, mode):
+    def __init__(self, mode, notify=None):
+        self.notify = notify
         self.start = time.monotonic()
         self.lines = ["Subtitle Generator · XXL r245.4 · Large-v3", f"Mode: {mode}", *hardware()]
 
     def add(self, message):
         self.lines.append(f"{time.monotonic()-self.start:.1f}s  {message}")
+
+        if self.notify:
+            self.notify(self.text())
 
     def text(self):
         return "\n".join(self.lines)

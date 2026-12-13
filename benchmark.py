@@ -67,9 +67,9 @@ def run(video, exe, device, languages, report, stop, debug):
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         wav = folder / "sample.wav"
-        report("Extracting first 90 seconds")
+        report("Extracting first 30 seconds")
         subprocess.run([exe.parent / "ffmpeg.exe", "-nostdin", "-v", "error", "-i", video,
-                        "-t", "90", "-vn", "-ar", "16000", "-ac", "1", wav],
+                        "-t", "30", "-vn", "-ar", "16000", "-ac", "1", wav],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=120)
         with wave.open(str(wav)) as audio:
@@ -77,16 +77,8 @@ def run(video, exe, device, languages, report, stop, debug):
         if not duration:
             raise ValueError("Empty sample")
         lines.append(f"{duration:.1f}s sample · timings include model startup")
-        # Keep model downloads and first-run kernel initialization out of timings.
-        report("Warming up Large-v3")
-        try:
-            engine.generate(wav, exe, device, lambda msg: report("Warm-up · " + msg),
-                            stop, debug, "Balanced", (languages[0],))
-        except InterruptedError:
-            raise
-        except Exception as exc:
-            debug.add(f"Warm-up failed · {type(exc).__name__}")
-            lines.append("Warm-up failed. First successful run may include initialization.")
+        lines.append("Cold start possible on Quality. AMD uses detailed tracing for this test.")
+        debug.add(f"Sample {duration:.1f}s · no warm-up · 180s idle / 360s max per AMD pass")
         for n, preset in enumerate(engine.PRESETS, 1):
             engine.check(stop)
             prefix = f"{n}/3 · {preset} · "
@@ -97,9 +89,10 @@ def run(video, exe, device, languages, report, stop, debug):
                     for lang in languages:
                         target = wav.with_suffix(f".{lang}.srt")
                         target.unlink(missing_ok=True)
+                        debug.add(f"Benchmark {n}/3 · {preset} · {lang}")
                         start = time.monotonic()
                         engine.generate(wav, exe, device, lambda msg: report(prefix + msg),
-                                        stop, debug, preset, (lang,))
+                                        stop, debug, preset, (lang,), detailed=True, benchmark=True)
                         timings.append(time.monotonic()-start)
                         texts[lang] = target.read_text(encoding="utf-8")
                 samples[preset] = texts
@@ -114,7 +107,8 @@ def run(video, exe, device, languages, report, stop, debug):
             except InterruptedError:
                 raise
             except Exception as exc:
-                lines.append(f"\n{preset} failed · {type(exc).__name__}")
+                reason = str(exc) if isinstance(exc, engine.Stalled) else type(exc).__name__
+                lines.append(f"\n{preset} failed · {reason}")
                 debug.add(f"{preset} failed · {type(exc).__name__}")
     debug.add("\n".join(lines))
     return "\n".join(lines), samples
