@@ -115,3 +115,49 @@ class TestProgress(unittest.TestCase):
         from progress import download_status
         self.assertTrue(download_status("XXL", 25, "100").endswith("25%"))
         self.assertNotIn("%", download_status("XXL", 25, None))
+
+
+class TestSetup(unittest.TestCase):
+    def test_retry_and_reuse(self):
+        import amd
+        import hashlib
+        import io
+        payload = b"correct"
+        checksum = hashlib.sha256(payload).hexdigest()
+        truncated = io.BytesIO(b"bad")
+        truncated.status = 200
+        events = []
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.dict(amd.PACKAGES, {"ct2": (amd.PACKAGES["ct2"][0], checksum)}), \
+                patch.dict(amd.SIZES, {"ct2": len(payload)}), \
+                patch("urllib.request.urlopen", side_effect=[truncated, io.BytesIO(payload)]) as get:
+            path = Path(tmp) / checksum
+            for _ in range(2):
+                amd.download("ct2", path, events.append, lambda: False)
+            self.assertEqual(get.call_count, 2)
+            self.assertEqual(path.read_bytes(), payload)
+            self.assertIn("bytes 3/7", str(events))
+            self.assertIn("Verified cached ct2", events)
+
+    def test_corrupt_download_rejected(self):
+        import amd
+        import io
+        def bad(*args, **kwargs):
+            response = io.BytesIO(b"bad")
+            response.status = 200
+            return response
+        with tempfile.TemporaryDirectory() as tmp, patch("urllib.request.urlopen", side_effect=bad) as get:
+            with self.assertRaisesRegex(amd.IntegrityError, "SHA256 received"):
+                amd.download("core", Path(tmp) / "core", lambda msg: None, lambda: False)
+            self.assertEqual(get.call_count, 3)
+            self.assertFalse(list(Path(tmp).iterdir()))
+
+    def test_setup_error(self):
+        import diagnostics
+        try:
+            raise ValueError(r"Invalid archive C:\Users\private\model")
+        except ValueError as exc:
+            detail = diagnostics.setup_failure(exc)
+            self.assertIn("test_engine.py", detail)
+            self.assertIn("Invalid archive", detail)
+            self.assertNotIn("private", detail)

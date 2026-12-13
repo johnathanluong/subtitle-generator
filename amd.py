@@ -1,5 +1,7 @@
 """Experimental, isolated Faster Whisper XXL ROCm runtime for Windows x64."""
 import hashlib
+import http.client
+import urllib.error
 import io
 import os
 from pathlib import Path
@@ -25,17 +27,56 @@ DEST = engine.ROOT / "amd-245-493"
 EXT = "_ext.cp310-win_amd64.pyd"
 
 
+SIZES = {"ct2": 194247348, "core": 636833391, "libraries_custom": 492439790}
+
+
+class IntegrityError(ValueError):
+    pass
+
+
 def download(name, path, report, stop):
     url, checksum = PACKAGES[name]
-    sha = hashlib.sha256()
-    with urllib.request.urlopen(url, timeout=90) as response, path.open("wb") as out:
-        while data := response.read(1024 * 1024):
-            engine.check(stop)
-            sha.update(data)
-            out.write(data)
-            report(engine.download_status("AMD setup · " + name, out.tell(), response.headers.get("Content-Length")))
-    if sha.hexdigest() != checksum:
-        raise ValueError(f"Invalid checksum for {name}")
+    expected = SIZES[name]
+    if path.is_file():
+        report(f"Checking cached {name}")
+        with path.open("rb") as cached:
+            if hashlib.file_digest(cached, "sha256").hexdigest() == checksum:
+                report(f"Verified cached {name}")
+                return
+    for attempt in range(1, 4):
+        engine.check(stop)
+        report(f"Downloading {name} · attempt {attempt}/3")
+        sha = hashlib.sha256()
+        try:
+            request = urllib.request.Request(url, headers={"Cache-Control": "no-cache",
+                                                           "Accept-Encoding": "identity"})
+            with urllib.request.urlopen(request, timeout=90) as response, \
+                    tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+                partial = Path(out.name)
+                try:
+                    while data := response.read(1024 * 1024):
+                        engine.check(stop)
+                        sha.update(data)
+                        out.write(data)
+                        report(engine.download_status("AMD setup · " + name, out.tell(), str(expected)))
+                        if out.tell() > expected:
+                            break
+                    if sha.hexdigest() != checksum:
+                        raise IntegrityError(f"{name} HTTP {response.status}, bytes {out.tell()}/{expected}, "
+                                             f"SHA256 received {sha.hexdigest()}, expected {checksum}")
+                    out.close()
+                    partial.replace(path)
+                finally:
+                    out.close()
+                    partial.unlink(missing_ok=True)
+            report(f"Verified {name} · {expected} bytes")
+            return
+        except (IntegrityError, urllib.error.URLError, TimeoutError, ConnectionError,
+                http.client.IncompleteRead) as exc:
+            report(str(exc) if isinstance(exc, IntegrityError) else
+                   f"{name} · {type(exc).__name__} · HTTP {getattr(exc, 'code', 'unknown')}")
+            if attempt == 3:
+                raise
 
 
 def unpack(name, path, target, stop):
@@ -66,6 +107,10 @@ def prepare(exe, report, stop, fetch=download):
         return DEST / exe.name
     if not (exe.parent / "_xxl_data/ctranslate2" / EXT).is_file():
         raise RuntimeError("Expected XXL r245.4 with Python 3.10")
+    cache = engine.ROOT / "amd-downloads"
+    cache.mkdir(exist_ok=True)
+    for name in PACKAGES:
+        fetch(name, cache / PACKAGES[name][1], report, stop)
     with tempfile.TemporaryDirectory(dir=engine.ROOT) as tmp:
         target = Path(tmp) / "staging"
         report("Preparing isolated XXL runtime")
@@ -75,12 +120,16 @@ def prepare(exe, report, stop, fetch=download):
         shutil.copytree(exe.parent, target, copy_function=copy,
                         ignore=shutil.ignore_patterns("*.log", "*.srt"))
         for name in PACKAGES:
-            archive = Path(tmp) / name
-            fetch(name, archive, report, stop)
+            archive = cache / PACKAGES[name][1]
             report(f"Unpacking {name}")
             unpack(name, archive, target, stop)
-            archive.unlink()
+        report("Finalizing AMD runtime")
         target.rename(DEST)
+    for _, checksum in PACKAGES.values():
+        try:
+            (cache / checksum).unlink(missing_ok=True)
+        except OSError:
+            pass
     return DEST / exe.name
 
 

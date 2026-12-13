@@ -101,3 +101,18 @@ def probe(exe, report):
         report.add(f"HIP probe exit=0x{result.returncode & 0xffffffff:08X}")
         if result.returncode:
             raise RuntimeError("HIP device or library check failed")
+
+
+
+def setup_failure(exc):
+    import traceback
+    from pathlib import Path
+    frames = traceback.extract_tb(exc.__traceback__)
+    location = " > ".join(f"{Path(f.filename).name}:{f.lineno} {f.name}" for f in frames[-5:])
+    detail = f"{type(exc).__name__} at {location}"
+    if isinstance(exc, ValueError):
+        message = re.sub(r"(?i)https?://\S+|[a-z]:[\\/].*|\\\\.*", "[redacted]", str(exc))
+        detail += " · " + message[:260]
+    if getattr(exc, "winerror", None):
+        detail += f" · Windows error {exc.winerror}"
+    return detail

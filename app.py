@@ -33,7 +33,11 @@ class Batch(QThread):
             if self.device == "amd":
                 debug.add(amd.VERSION)
                 stage = "AMD runtime preparation"
-                exe = amd.prepare(exe, note, stop)
+                def setup_note(msg):
+                    if " MB" not in msg:
+                        debug.add(msg)
+                    note(msg)
+                exe = amd.prepare(exe, setup_note, stop)
                 debug.add("Isolated runtime ready")
                 stage = "HIP device check"
                 note(stage)
@@ -72,7 +76,7 @@ class Batch(QThread):
             summary = "Stopped"
         except Exception as exc:
             summary = f"{stage} failed · {type(exc).__name__} · See diagnostics"
-            debug.add(f"System code={getattr(exc, 'errno', None)}, HTTP={getattr(exc, 'code', None)}")
+            debug.add(diagnostics.setup_failure(exc))
         debug.add(summary)
         self.result.emit(summary, debug.text())
 
@@ -266,6 +270,17 @@ class Window(QWidget):
 
 
 if __name__ == "__main__":
+    if "--check-amd-setup" in sys.argv:
+        def log_setup(msg):
+            if " MB" not in msg:
+                with (engine.ROOT / "setup-check.log").open("a", encoding="utf-8") as log:
+                    print(msg, file=log)
+        try:
+            amd.prepare(engine.executable(), log_setup, lambda: False)
+        except Exception as exc:
+            log_setup(diagnostics.setup_failure(exc))
+            sys.exit(1)
+        sys.exit(0)
     if len(sys.argv) == 4 and sys.argv[1] == "--hip-probe":
         sys.exit(diagnostics.hip_probe(Path(sys.argv[2]), Path(sys.argv[3])))
     app = QApplication(sys.argv)

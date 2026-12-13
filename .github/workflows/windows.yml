@@ -42,8 +42,14 @@ jobs:
           (Get-FileHash xxl.7z).Hash | Set-Content -Encoding ascii dist/SubtitleGenerator/xxl.sha256
       - name: Check isolated AMD runtime startup
         run: |
-          python -c "import amd, engine; amd.prepare(engine.executable(), lambda msg: None, lambda: False)"
-          if ($LASTEXITCODE) { exit 1 }
+          New-Item -ItemType Directory check
+          Copy-Item -Recurse dist/SubtitleGenerator/* check/
+          Move-Item runtime check/runtime
+          $p = Start-Process ./check/SubtitleGenerator.exe -ArgumentList '--check-amd-setup' -PassThru -Wait
+          Get-Content check/setup-check.log
+          if ($p.ExitCode -ne 0) { throw 'Packaged AMD setup failed' }
+          Move-Item check/amd-245-493 .
+          Move-Item check/runtime .
           python -c "import subprocess, amd, engine, os; exe=amd.DEST / engine.executable().name; subprocess.run([exe, '--help'], cwd=exe.parent, env={**os.environ, **amd.environment(exe, amd.DEST / 'trace')}, timeout=90, check=True)"
       - name: Launch packaged GUI
         working-directory: dist/SubtitleGenerator
